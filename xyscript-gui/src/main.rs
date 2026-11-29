@@ -1820,6 +1820,87 @@ mod menu_tests {
     }
 
     #[test]
+    fn long_line_shape_is_capped_not_crashed() {
+        // A single pathologically long logical line (a 6 MB minified-blob shape — here 1 MB to keep the
+        // test quick) must NOT be handed to cosmic whole: cosmic shapes a `BufferLine` as a unit, so the
+        // full line would shape millions of glyphs and freeze/OOM on the first paint. The #1 guard caps
+        // what each line SHAPES while leaving the window's full-length offset tables intact. Without the
+        // guard this test itself hangs/OOMs on the shape; with it, it returns promptly.
+        const CAP: usize = 64 * 1024; // mirrors MAX_LINE_SHAPE_BYTES in build_window_cosmic
+        let mut app = GuiApp::new();
+        let long = "x".repeat(1_000_000);
+        app.editor.insert_str(&format!("before\n{long}\nafter\n"));
+        app.pane_view.scroll_line = 0; // viewport at top; the long line (logical line 1) is in-window
+
+        let (buffer, win) = app.windowed_buffer(400, 300);
+
+        // No cosmic BufferLine exceeds the shape cap — the long line is capped; neighbours are untouched.
+        let longest = buffer.lines.iter().map(|l| l.text().len()).max().unwrap_or(0);
+        assert!(
+            longest <= CAP,
+            "a window line shaped {longest} bytes; the guard must cap shaping at {CAP}"
+        );
+        // The guard must NOT corrupt the window: the offset tables still describe the FULL long line, so
+        // caret/hit mapping stays anchored, and the neighbouring short line is shaped verbatim.
+        assert!(
+            win.display.len() >= 1_000_000,
+            "window display must retain the FULL long line for offset mapping, got {}",
+            win.display.len()
+        );
+        assert!(
+            buffer.lines.iter().any(|l| l.text() == "before"),
+            "the short neighbour line must be shaped intact"
+        );
+    }
+
+    #[test]
+    fn wrap_off_long_line_shapes_only_the_horizontal_window() {
+        // #2: under WRAP off, an over-long line must be shaped only over the horizontal byte window that
+        // tracks `scroll_h` (so you can scroll through the whole line, always shaping ~a screenful), with
+        // offset mapping exact THROUGH the slice (caret/hit rebase by ±byte_lo).
+        let mut app = GuiApp::new();
+        if app.editor.wrap() {
+            app.editor.run_command("WRAP"); // bare toggles → WRAP off
+        }
+        assert!(!app.editor.wrap(), "test needs WRAP off");
+        let long = "x".repeat(2_000_000);
+        app.editor.insert_str(&format!("head\n{long}\ntail\n"));
+        app.pane_view.scroll_line = 1; // park on the long line (logical line index 1)
+        let (w, h) = (400usize, 300usize);
+
+        // First build measures the true monospace advance.
+        let _ = app.windowed_buffer(w, h);
+        let adv = app.win_hadvance;
+        assert!(adv > 0.1, "advance measured, got {adv}");
+
+        // Scroll far right — to ~byte column 1,000,000 of the 2 MB line.
+        app.pane_view.scroll_h = 1_000_000.0 * adv;
+        let (buffer, win) = app.windowed_buffer(w, h);
+
+        let li = 1 - win.start_line; // the long line's index within the window
+        let hs = app.win_hslice[li].expect("the over-long line is horizontally sliced under WRAP off");
+        assert_eq!(hs.full_bytes, 2_000_000, "full length is tracked for the scrollbar extent");
+        assert!(hs.slice_bytes < 64 * 1024, "shapes only a screenful-ish window, got {}", hs.slice_bytes);
+        assert!(
+            hs.byte_lo > 900_000 && hs.byte_lo <= 1_000_000,
+            "the shaped window tracks scroll_h, byte_lo = {}",
+            hs.byte_lo
+        );
+        assert_eq!(
+            buffer.lines[li].text().len(),
+            hs.slice_bytes,
+            "cosmic holds only the slice, not the 2 MB line"
+        );
+
+        // Offset mapping round-trips THROUGH the slice: a rope offset inside the visible window.
+        let line_start = app.editor.doc(app.editor.active_index()).line_byte_range(1).0;
+        let off = line_start + hs.byte_lo + 100; // 100 bytes into the shaped slice
+        let cur = app.win_cursor_at(&win, off).expect("an in-window offset maps to a cursor");
+        assert_eq!(cur.index, 100, "the cosmic cursor index is relative to the shaped slice (rebased by byte_lo)");
+        assert_eq!(app.win_rope_at(&win, cur), off, "cursor <-> rope round-trips through the slice");
+    }
+
+    #[test]
     #[cfg(feature = "lint")]
     fn spelling_underline_waits_for_word_completion() {
         // The word being typed (ending at the caret, no separator yet) must NOT be underlined; once a
@@ -2377,6 +2458,18 @@ struct DocWindow {
     nl: Rc<[usize]>,
 }
 
+/// #2 horizontal-window slice for one over-long logical line (`WRAP off`). All offsets are BYTE
+/// offsets within the line's window-display text; byte columns double as monospace cells (exact for
+/// ASCII). cosmic shapes only `line[byte_lo .. byte_lo+slice_bytes]`; `full_bytes` is the line's true
+/// length, used for the scrollbar extent and for clamping. The shaped slice always covers the viewport
+/// (plus margin) around `scroll_h`, so the on-screen caret/clicks fall inside it.
+#[derive(Clone, Copy)]
+struct HSlice {
+    byte_lo: usize,
+    slice_bytes: usize,
+    full_bytes: usize,
+}
+
 /// A `MSG` message box on screen: the text, and an optional deadline after which it
 /// self-dismisses (`MSG /T:<secs>`).
 struct MessageBox {
@@ -2881,6 +2974,19 @@ struct GuiApp {
     win_buffer: Option<Buffer>,
     win_sigs: Vec<u64>,
     win_global_sig: u64,
+    /// #2 horizontal (intra-line) windowing for over-long lines under `WRAP off`. Parallels the window
+    /// lines / cosmic buffer lines: `Some` for a line sliced to a horizontal viewport window, `None`
+    /// for a normally-shaped line (and for the `WRAP on` #1-cap path). An over-long line is shaped only
+    /// over the byte window `[byte_lo, byte_lo+slice_bytes)`; geometry is pure monospace arithmetic
+    /// (`x = byte_col × win_hadvance`), exact for offsets (caret/hit map by ±`byte_lo`) and visually
+    /// exact for ASCII — the pathological case (minified JS/CSS/JSON) is ASCII. See `build_window_cosmic`.
+    win_hslice: Vec<Option<HSlice>>,
+    /// Device px per monospace cell, MEASURED from the editor font this frame (not the `×0.6` estimate),
+    /// so the horizontal scrollbar reaches exactly the end of an over-long line. 0 until first measured.
+    win_hadvance: f32,
+    /// `hshift` (horizontal scroll, device px) handed to `draw_indented` for the current frame — the
+    /// manual glyph path pans each line left by this, mirroring the `ed.draw` closure's `x - hshift`.
+    draw_hshift: i32,
     /// Whether the Document ▸ Properties info box is showing.
     properties_open: bool,
     /// Whether the Help ▸ About box is showing.
@@ -3238,6 +3344,9 @@ impl GuiApp {
             win_buffer: None,
             win_sigs: Vec::new(),
             win_global_sig: 0,
+            win_hslice: Vec::new(),
+            win_hadvance: 0.0,
+            draw_hshift: 0,
             properties_open: false,
             about_open: false,
             menu_nav: None,
@@ -4009,17 +4118,88 @@ impl GuiApp {
         if display.ends_with('\n') && !win.at_eof {
             segs.pop();
         }
+        // See the per-line guard below. 64 KiB is comfortably inside the per-frame shaping budget the
+        // window already sustains (its WIN_*_BYTES span reaches ~112 KiB across lines) yet far above any
+        // real visible width, so ordinary files never reach it and shape exactly as before.
+        const MAX_LINE_SHAPE_BYTES: usize = 64 * 1024;
+        // #2: for `WRAP off`, when an over-long line is present, measure the true monospace cell width and
+        // the horizontal byte window around `scroll_h`, so that line is shaped only over its visible span.
+        let wrap_off = !self.editor.wrap();
+        let over_long = segs.iter().any(|&(a, b)| b - a > MAX_LINE_SHAPE_BYTES);
+        let (hslice_lo, hslice_hi) = if wrap_off && over_long {
+            // True cell width (not the ×0.6 estimate), so the scrollbar reaches exactly the line end.
+            let mut mb = Buffer::new(&mut self.font_system, metrics);
+            mb.set_text("00000000", &mono(), Shaping::Advanced, None);
+            mb.shape_until_scroll(&mut self.font_system, false);
+            let adv = mb
+                .layout_runs()
+                .next()
+                .map(|r| r.line_w / 8.0)
+                .filter(|v| *v > 0.1)
+                .unwrap_or((self.font_size * s * 0.6).max(1.0));
+            self.win_hadvance = adv;
+            // Byte columns double as cells (exact for ASCII). A generous margin absorbs a frame of
+            // scroll/typing and keeps the on-screen caret inside the shaped slice.
+            const HMARGIN: usize = 512;
+            let vis = ((w as f32 / adv).ceil() as usize).max(1);
+            let left = (self.pane_view.scroll_h / adv).floor().max(0.0) as usize;
+            (left.saturating_sub(HMARGIN), left + vis + HMARGIN)
+        } else {
+            if self.win_hadvance <= 0.1 {
+                self.win_hadvance = (self.font_size * s * 0.6).max(1.0);
+            }
+            (0, 0)
+        };
+        let mut hslices: Vec<Option<HSlice>> = vec![None; segs.len()];
         let mut new_lines: Vec<BufferLine> = Vec::with_capacity(segs.len());
         let mut new_sigs: Vec<u64> = Vec::with_capacity(segs.len());
         for (li, &(a, b)) in segs.iter().enumerate() {
-            let text = &display[a..b];
-            let lc = &colors[a..b];
-            let la = &cattrs[a..b];
+            // Long-line guard: never hand cosmic a multi-megabyte `BufferLine`. cosmic shapes a
+            // `BufferLine` as an indivisible unit, so a single 6 MB logical line (e.g. a minified JS/CSS
+            // blob) would shape millions of glyphs on the first paint — seconds of freeze, and enough
+            // layout memory to OOM/crash. The window's `display`/`nl`/`cr`/offset tables stay at FULL
+            // length and the line keeps its own trailing `\n`, so cosmic's line COUNT is unchanged —
+            // line-index alignment and every other line stay exact. Two over-long paths:
+            //   • `WRAP off` (#2): shape only the horizontal byte window `[text_lo, text_hi)` that tracks
+            //     `scroll_h`, recorded in `hslices[li]` so caret/hit/draw rebase by it — the whole line
+            //     is reachable by scrolling, always shaping ~a screenful.
+            //   • `WRAP on` (#1): no horizontal axis to window and word-wrap points are sequential, so
+            //     fall back to the first `MAX_LINE_SHAPE_BYTES` (tail not shown until a future wrap-on fix).
+            let full_len = b - a;
+            let (text_lo, text_hi) = if full_len > MAX_LINE_SHAPE_BYTES {
+                if wrap_off {
+                    let mut lo = (a + hslice_lo).min(b);
+                    let mut hi = (a + hslice_hi).min(b);
+                    while lo > a && !display.is_char_boundary(lo) {
+                        lo -= 1;
+                    }
+                    while hi < b && !display.is_char_boundary(hi) {
+                        hi += 1;
+                    }
+                    hslices[li] = Some(HSlice { byte_lo: lo - a, slice_bytes: hi - lo, full_bytes: full_len });
+                    (lo, hi)
+                } else {
+                    let mut cap = a + MAX_LINE_SHAPE_BYTES;
+                    while cap > a && !display.is_char_boundary(cap) {
+                        cap -= 1;
+                    }
+                    (a, cap)
+                }
+            } else {
+                (a, b)
+            };
+            let text = &display[text_lo..text_hi];
+            let lc = &colors[text_lo..text_hi];
+            let la = &cattrs[text_lo..text_hi];
             let sig = {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 text.hash(&mut h);
                 lc.hash(&mut h);
                 la.hash(&mut h);
+                // Content-based (never the position `a`), so a line reuses its cached shaped layout as the
+                // window scrolls. `full_len` separates a capped/sliced line from a whole one with the same
+                // visible bytes; a moving horizontal slice re-hashes naturally because its `text` differs.
+                full_len.hash(&mut h);
                 h.finish()
             };
             let line = by_sig.get_mut(&sig).and_then(|v| v.pop()).unwrap_or_else(|| {
@@ -4059,6 +4239,8 @@ impl GuiApp {
             new_sigs.push(0);
         }
         self.win_sigs = new_sigs;
+        self.win_hslice = hslices; // #2: parallels the window lines; `hslice_of` tolerates the empty-window case
+
         // `w`/`h` are PIXELS; scale the font metrics to match so glyphs rasterize at device resolution
         // (crisp). All cosmic-space geometry (caret/hit/scroll) is then in pixels.
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
@@ -4262,7 +4444,12 @@ impl GuiApp {
         for run in buffer.layout_runs() {
             let first = prev != Some(run.line_i);
             prev = Some(run.line_i);
-            let off = if first { 0.0 } else { self.wi_indent.get(run.line_i).copied().unwrap_or(0.0) };
+            // Base = hanging-indent (WRAPINDENT) for a continuation row. #2: add the slice x-origin for an
+            // over-long sliced line, and pan everything left by the horizontal scroll (`draw_hshift`, 0
+            // unless `WRAP off`). For the plain WRAPINDENT path both #2 terms are 0, so `off` is unchanged.
+            let off = if first { 0.0 } else { self.wi_indent.get(run.line_i).copied().unwrap_or(0.0) }
+                + self.hoff(run.line_i)
+                - self.draw_hshift as f32;
             let line_top = run.line_top as i32;
             let line_height = run.line_height as u32;
 
@@ -4311,6 +4498,46 @@ impl GuiApp {
         }
     }
 
+    /// #2: the horizontal slice for window line `line`, if it is an over-long sliced line.
+    fn hslice_of(&self, line: usize) -> Option<HSlice> {
+        self.win_hslice.get(line).copied().flatten()
+    }
+
+    /// #2: device-px x-origin for window line `line` — the shaped slice begins at byte column
+    /// `byte_lo`, so its glyphs/caret draw `byte_lo × advance` to the right of cosmic's local x.
+    /// Zero for a normally-shaped line (no slice).
+    fn hoff(&self, line: usize) -> f32 {
+        self.hslice_of(line).map_or(0.0, |s| s.byte_lo as f32 * self.win_hadvance)
+    }
+
+    /// #2: a cosmic cursor whose `index` is relative to the FULL line → relative to the shaped SLICE
+    /// (what cosmic actually holds). No-op off a sliced line. Clamps into the slice so an off-screen
+    /// offset lands on the nearest shaped edge.
+    fn to_slice_cursor(&self, cur: Cursor) -> Cursor {
+        match self.hslice_of(cur.line) {
+            Some(s) => Cursor::new(cur.line, cur.index.saturating_sub(s.byte_lo).min(s.slice_bytes)),
+            None => cur,
+        }
+    }
+
+    /// #2: inverse of [`to_slice_cursor`] — a slice-relative cosmic cursor (from `cursor_position`/
+    /// `hit`) → relative to the FULL line, for mapping back to a rope offset.
+    fn to_full_cursor(&self, cur: Cursor) -> Cursor {
+        match self.hslice_of(cur.line) {
+            Some(s) => Cursor::new(cur.line, cur.index + s.byte_lo),
+            None => cur,
+        }
+    }
+
+    /// #2: hit-test at an ABSOLUTE screen-column `goal` (content x including a sliced line's origin) on
+    /// the row under `y` — undoing both the row's hanging indent and, for an over-long sliced line, its
+    /// slice origin, so `buffer.hit` matches the glyphs cosmic actually shaped. Used by the vertical
+    /// motions (`page_move`, `visual_vmove`) which hold a pixel goal column. No-op off a sliced line.
+    fn hit_goal(&self, buffer: &Buffer, goal: f32, y: f32) -> Option<Cursor> {
+        let line_hoff = buffer.hit(0.0, y).map_or(0.0, |c| self.hoff(c.line));
+        buffer.hit(goal - self.wi_offset_at_y(y) - line_hoff, y)
+    }
+
     /// Global rope offset → window-local cosmic [`Cursor`] (line is window-relative).
     /// `None` if the offset falls outside the window.
     fn win_cursor_at(&self, win: &DocWindow, rope_off: usize) -> Option<Cursor> {
@@ -4326,7 +4553,8 @@ impl GuiApp {
         if wd > win.decoded_len {
             return None;
         }
-        Some(byte_to_cursor(&win.display, decoded_to_display(wd, &win.cr), &win.nl))
+        // #2: cosmic only holds the slice of an over-long line, so rebase the index into it.
+        Some(self.to_slice_cursor(byte_to_cursor(&win.display, decoded_to_display(wd, &win.cr), &win.nl)))
     }
 
     /// Like [`win_cursor_at`] but clamps an out-of-window offset to the window's edge —
@@ -4338,11 +4566,13 @@ impl GuiApp {
             win.start_decoded,
         );
         let wd = g.saturating_sub(win.start_decoded).min(win.decoded_len);
-        byte_to_cursor(&win.display, decoded_to_display(wd, &win.cr), &win.nl)
+        self.to_slice_cursor(byte_to_cursor(&win.display, decoded_to_display(wd, &win.cr), &win.nl))
     }
 
     /// Window-local cosmic [`Cursor`] → global rope offset (mouse/hit-test result → caret).
     fn win_rope_at(&self, win: &DocWindow, cur: Cursor) -> usize {
+        // #2: a hit/caret cursor on an over-long line is slice-relative — rebase to the full line first.
+        let cur = self.to_full_cursor(cur);
         let disp = cursor_to_byte(&win.display, cur, &win.nl);
         let wd = display_to_decoded(disp, &win.cr, win.decoded_len);
         // Anchored inverse: walk forward from the window start (~a page), never the whole doc.
@@ -4477,13 +4707,18 @@ impl GuiApp {
         };
         let (sx, sy, ex, ey) = (sxf as i32, syf as i32, exf as i32, eyf as i32);
         let lh_f = lh_px as f32;
+        // #2: a rect on an over-long sliced line needs the slice x-origin added (its glyphs/caret are
+        // rebased by `hoff`). The first/last rows carry the span's own lines; interior rows are other
+        // (unsliced) logical lines, so `hoff` is 0 there. `hshift` is applied later, centrally.
+        let hoff_s = self.hoff(sc.line) as i32;
+        let hoff_e = self.hoff(ec.line) as i32;
         if sy == ey {
-            let o = self.wi_offset_at_y(syf) as i32;
+            let o = self.wi_offset_at_y(syf) as i32 + hoff_s;
             if ex > sx {
                 emit(sx + o, sy, ex + o, sy + lh_px);
             }
         } else {
-            let o0 = self.wi_offset_at_y(syf) as i32;
+            let o0 = self.wi_offset_at_y(syf) as i32 + hoff_s;
             emit(sx + o0, sy, w_px + o0, sy + lh_px);
             let (mut y, mut yf) = (sy + lh_px, syf + lh_f);
             while y < ey {
@@ -4493,7 +4728,7 @@ impl GuiApp {
                 yf += lh_f;
             }
             if ex > 0 {
-                let oe = self.wi_offset_at_y(eyf) as i32;
+                let oe = self.wi_offset_at_y(eyf) as i32 + hoff_e;
                 emit(oe, ey, ex + oe, ey + lh_px);
             }
         }
@@ -4941,15 +5176,36 @@ impl GuiApp {
         // Paint the caret ourselves at the real cursor (cosmic's built-in caret draw was
         // unreliable beyond the first line). `None` ⇒ caret scrolled off-window, none drawn.
         // `WRAPINDENT`: shift by the caret row's hanging-indent offset so it sits with its text.
-        let mut caret_px = cursor.and_then(|c| buffer.cursor_position(&c)).map(|(x, y)| {
-            // `CARETMOTION` (visual): draw the caret at the visual x its last per-glyph step landed on, so at a
-            // direction boundary it sits on the side we moved to — `cursor_position` alone collapses a
-            // boundary index to one fixed side. Only while the caret is still at that offset.
-            let x = match self.bidi_vx {
-                Some((o, vx)) if self.editor.caret_visual() && o == doc_cursor => vx,
-                _ => x,
-            };
-            (x + self.wi_offset_at_y(y), y)
+        let mut caret_px = cursor.and_then(|c| {
+            if self.hslice_of(c.line).is_some() {
+                // #2: on a sliced over-long line the caret may sit OUTSIDE the shaped slice (cosmic
+                // clamped it to the slice edge). Derive its x from the TRUE byte column (monospace:
+                // col × advance) instead, so the follow logic below scrolls straight to a far caret
+                // (e.g. `End` on a 6 MB line) in ONE step rather than crawling the view there frame by
+                // frame. `y` still comes from cosmic (the line's row top). No bidi on these giant data
+                // lines, so the CARETMOTION-visual refinement doesn't apply.
+                let doc = self.editor.doc(self.editor.active_index());
+                let g = doc.decoded_offset_from(doc_cursor, win.start_byte, win.start_decoded);
+                let wd = g.saturating_sub(win.start_decoded).min(win.decoded_len);
+                let disp = decoded_to_display(wd, &win.cr);
+                let line_start = if c.line > 0 { win.nl[c.line - 1] + 1 } else { 0 };
+                let col = disp.saturating_sub(line_start) as f32;
+                buffer
+                    .cursor_position(&c)
+                    .map(|(_x, y)| (col * self.win_hadvance + self.wi_offset_at_y(y), y))
+            } else {
+                let hoff = self.hoff(c.line);
+                buffer.cursor_position(&c).map(|(x, y)| {
+                    // `CARETMOTION` (visual): draw the caret at the visual x its last per-glyph step landed on, so at a
+                    // direction boundary it sits on the side we moved to — `cursor_position` alone collapses a
+                    // boundary index to one fixed side. Only while the caret is still at that offset.
+                    let x = match self.bidi_vx {
+                        Some((o, vx)) if self.editor.caret_visual() && o == doc_cursor => vx,
+                        _ => x,
+                    };
+                    (x + hoff + self.wi_offset_at_y(y), y)
+                })
+            }
         });
 
         // Shape the caret's VISUAL (wrapped) line for `RL` (delete visual line): the rope-byte range
@@ -5035,7 +5291,16 @@ impl GuiApp {
             self.pane_view.content_w = 0.0;
             0
         } else {
-            let content_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max);
+            let shaped_w = buffer.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max);
+            // #2: a sliced over-long line only SHAPES its visible window, so its `line_w` is ~a screenful.
+            // Report its FULL width (full_bytes × advance) instead, or the scrollbar would think the line
+            // fits and clamp `scroll_h` to 0 — you could never scroll to its tail.
+            let sliced_full_w = self
+                .win_hslice
+                .iter()
+                .filter_map(|s| s.map(|s| s.full_bytes as f32 * self.win_hadvance))
+                .fold(0.0_f32, f32::max);
+            let content_w = shaped_w.max(sliced_full_w);
             let cell = (self.font_size * self.render_scale * 0.6).max(1.0);
             let mut sh = self.pane_view.scroll_h;
             if following {
@@ -5080,9 +5345,10 @@ impl GuiApp {
                         return None; // this caret is scrolled off-window
                     }
                     let cur = self.win_cursor_clamped(&win, off);
+                    let hoff = self.hoff(cur.line); // #2: slice origin for an over-long line
                     buffer
                         .cursor_position(&cur)
-                        .map(|(x, y)| (x + self.wi_offset_at_y(y) - hshift as f32, y))
+                        .map(|(x, y)| (x + hoff + self.wi_offset_at_y(y) - hshift as f32, y))
                 })
                 .collect()
         };
@@ -5402,7 +5668,13 @@ impl GuiApp {
         let text_c = CColor::rgb(fr, fg_, fb);
         let sel_c = CColor::rgb(selr, selg, selb);
         let seltxt_c = CColor::rgb(sfr, sfg, sfb);
-        if self.wi_rows.is_empty() {
+        // #2: a horizontally-sliced over-long line needs the line-AWARE draw path (cosmic's `ed.draw`
+        // closure gets no line index, so it can't add the per-line slice origin). Route the whole frame
+        // through `draw_indented` when any line is sliced; it pans by `draw_hshift` and offsets each line
+        // by `hoff`, matching `ed.draw`'s uniform `x - hshift` for the normal lines.
+        self.draw_hshift = hshift;
+        let has_hslice = self.win_hslice.iter().any(|s| s.is_some());
+        if self.wi_rows.is_empty() && !has_hslice {
             // Default path: cosmic draws glyphs + selection band at the margin (unchanged behaviour).
             let mut ed = Editor::new(&mut buffer);
             ed.set_cursor(cosmic_cursor);
@@ -5419,7 +5691,8 @@ impl GuiApp {
                 |x, y, cw, ch, color| blend_cell(&mut canvas, w, h, x - hshift, y, cw, ch, color),
             );
         } else {
-            // WRAPINDENT path: draw each visual row shifted right by its hanging-indent offset.
+            // WRAPINDENT and/or #2 horizontal-slice path: draw each visual row shifted by its indent,
+            // slice origin, and the horizontal scroll.
             self.draw_indented(&mut buffer, &mut canvas, w, h, cosmic_cursor, selection, text_c, sel_c, seltxt_c);
         }
 
@@ -6072,7 +6345,11 @@ impl GuiApp {
         // The caret's current screen position, to keep it on the same row while paging.
         // It may be off-window (None) — e.g. after a wheel scroll — but we still page the
         // view; we never bail out here, or holding the key would wedge.
-        let caret = self.win_cursor_at(&win, doc_cursor).and_then(|c| buffer.cursor_position(&c));
+        // #2: `+ hoff` lifts a sliced over-long line's slice-local x to its absolute column, so the goal
+        // column is in the same space as the hits below (which subtract it back out via `hit_goal`).
+        let caret = self
+            .win_cursor_at(&win, doc_cursor)
+            .and_then(|c| buffer.cursor_position(&c).map(|(cx, cy)| (cx + self.hoff(c.line), cy)));
         // Screen-column goal (content x + the row's hanging indent), converted back to content x at
         // each hit below so paging holds the caret's visual column across differently-indented rows.
         let goal = self.goal_x.or(caret.map(|(cx, cy)| cx + self.wi_offset_at_y(cy))).unwrap_or(0.0);
@@ -6106,9 +6383,9 @@ impl GuiApp {
                 .unwrap_or(if down { 0.5 * lh_px } else { h as f32 - 0.5 * lh_px }),
         };
         let aim = aim_y.clamp(0.0, h as f32);
-        let target = buffer
-            .hit(goal - self.wi_offset_at_y(aim), aim)
-            .or_else(|| buffer.hit(goal - self.wi_offset_at_y(0.5 * lh_px), 0.5 * lh_px))
+        let target = self
+            .hit_goal(&buffer, goal, aim)
+            .or_else(|| self.hit_goal(&buffer, goal, 0.5 * lh_px))
             .map(|cur| self.win_rope_at(&win, cur));
         if let Some(off) = target {
             self.editor.host_mut().move_active_to(off, extend);
@@ -6379,15 +6656,15 @@ impl GuiApp {
             // buffer is returned to the cache so no `windowed_buffer` result escapes unstashed.
             let step: Option<(f32, Option<usize>)> = self
                 .win_cursor_at(&win, doc_cursor)
-                .and_then(|c| buffer.cursor_position(&c))
+                // #2: `+ hoff` for a sliced over-long line (0 under WRAP on, where this path runs).
+                .and_then(|c| buffer.cursor_position(&c).map(|(cx, cy)| (cx + self.hoff(c.line), cy)))
                 .map(|(cx, cy)| {
                     // Goal is a SCREEN column (content x + the caret row's hanging indent), holding its
                     // visual position across rows of differing indentation. WRAPINDENT off ⇒ plain `cx`.
                     let goal = self.goal_x.unwrap_or(cx + self.wi_offset_at_y(cy));
                     let target_y = cy + if down { 1.5 * lh_px } else { -0.5 * lh_px };
                     let off = if target_y >= 0.0 && target_y < h as f32 {
-                        buffer
-                            .hit(goal - self.wi_offset_at_y(target_y), target_y)
+                        self.hit_goal(&buffer, goal, target_y)
                             .map(|cur| self.win_rope_at(&win, cur))
                             // Accept only a move that changes rows; at the very edge `hit` can clamp
                             // back to the caret's own row — then we scroll and retry instead.
@@ -6590,6 +6867,10 @@ impl GuiApp {
         // click x before hit-testing (no-op when the mode is off / the row is a first row). `WRAP off`
         // draws glyphs shifted LEFT by `scroll_h`, so add it back to map the click into cosmic space.
         let x = x - self.wi_offset_at_y(y) + self.pane_view.scroll_h;
+        // #2: an over-long line is shaped as a slice starting at byte column `byte_lo`; map the click into
+        // that slice's local x (subtract its origin) so `buffer.hit` matches the shaped glyphs. No-op off a
+        // sliced line (`hoff` 0). The `hit(0.0, y)` probe just resolves which line the point is on.
+        let x = x - buffer.hit(0.0, y).map_or(0.0, |c| self.hoff(c.line));
         let r = buffer.hit(x, y).map(|cur| self.win_rope_at(&win, cur));
         self.win_buffer = Some(buffer); // keep the shaped-line cache (see `win_buffer`)
         r
@@ -6611,6 +6892,10 @@ impl GuiApp {
         // WRAPINDENT: undo the continuation row's draw shift before matching against its glyphs.
         // `WRAP off`: also add back the horizontal scroll so the click maps into cosmic space.
         let x = x - self.wi_offset_at_y(y) + self.pane_view.scroll_h;
+        // #2: an over-long line is shaped as a slice starting at byte column `byte_lo`; map the click into
+        // that slice's local x (subtract its origin) so `buffer.hit` matches the shaped glyphs. No-op off a
+        // sliced line (`hoff` 0). The `hit(0.0, y)` probe just resolves which line the point is on.
+        let x = x - buffer.hit(0.0, y).map_or(0.0, |c| self.hoff(c.line));
         let r = leading_glyph_cursor(&buffer, x, y)
             // Point is left/right of the row's glyphs, on an empty row, or off the text → nearest.
             .or_else(|| buffer.hit(x, y))
@@ -6631,6 +6916,10 @@ impl GuiApp {
         let (w, h) = self.pane_view.canvas_px; // PIXELS
         let (buffer, win) = self.windowed_buffer(w, h);
         let x = x - self.wi_offset_at_y(y) + self.pane_view.scroll_h;
+        // #2: an over-long line is shaped as a slice starting at byte column `byte_lo`; map the click into
+        // that slice's local x (subtract its origin) so `buffer.hit` matches the shaped glyphs. No-op off a
+        // sliced line (`hoff` 0). The `hit(0.0, y)` probe just resolves which line the point is on.
+        let x = x - buffer.hit(0.0, y).map_or(0.0, |c| self.hoff(c.line));
         let r = glyph_edge_cursor(&buffer, x, y, true)
             .or_else(|| buffer.hit(x, y))
             .map(|cur| self.win_rope_at(&win, cur));
