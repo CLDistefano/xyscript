@@ -9860,6 +9860,41 @@ msg.bookmark.nav_moved = kirjanmerkki {index}/{total} — siirretty
     }
 
     #[test]
+    fn grepcount_special_reflects_the_last_search() {
+        // `$GREPCOUNT` is the match count of the most recently completed GREP.
+        let mut e = ed();
+        e.host_mut().virtual_fs = true;
+        assert_eq!(e.special_str("GREPCOUNT"), "0", "zero before any GREP");
+
+        e.run_command("NEW one.txt");
+        e.run_command(r#"INSERT "hello cat world""#);
+        e.run_command("NEW two.txt");
+        e.run_command(r#"INSERT "no feline here""#);
+        e.run_command("NEW three.txt");
+        e.run_command(r#"INSERT "another cat sits""#);
+
+        let drain = |e: &mut Editor| {
+            for _ in 0..2000 {
+                let _ = e.poll_grep();
+                if !e.grep_in_progress() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!e.grep_in_progress(), "grep finished");
+        };
+
+        e.run_command("GREP cat ALLTABS");
+        drain(&mut e);
+        assert_eq!(e.special_str("GREPCOUNT"), "2", "two open tabs contain 'cat'");
+
+        // A follow-up search with no matches resets the count to 0.
+        e.run_command("GREP zzznomatch ALLTABS");
+        drain(&mut e);
+        assert_eq!(e.special_str("GREPCOUNT"), "0", "no matches → 0");
+    }
+
+    #[test]
     fn run_grep_dispatches_a_search_like_the_dialog() {
         use std::fs;
         use std::sync::atomic::{AtomicU32, Ordering};
