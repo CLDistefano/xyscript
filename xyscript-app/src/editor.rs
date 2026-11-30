@@ -13437,6 +13437,51 @@ msg.bookmark.nav_moved = kirjanmerkki {index}/{total} — siirretty
     }
 
     #[test]
+    fn autosave_preserves_the_selection() {
+        // An autosave pass must not cancel the active selection (reported: selecting text, then an
+        // autosave tick deselects it).
+        let mut e = Editor::new(typing_keymap());
+        e.host_mut().virtual_fs = true;
+        e.host_mut().files.insert("a.txt".into(), "hello world".into());
+        e.run_command("open a.txt");
+        e.run_command(r#"insert "X""#); // modify so the autosave pass actually writes
+        e.run_command("DW"); // define (select) the word under the caret
+        assert!(e.document().has_selection(), "precondition: a selection is active");
+        let before = e.selection_text();
+        assert_eq!(e.autosave_now(), Ok(1), "autosave writes the modified file");
+        assert!(e.document().has_selection(), "autosave must NOT cancel the selection");
+        assert_eq!(e.selection_text(), before, "the same text stays selected after autosave");
+    }
+
+    #[test]
+    fn autosave_does_not_trigger_an_autoreopen_reload() {
+        // Real fs + both features on: AUTOSAVE writes the file, and AUTOREOPEN must NOT then mistake the
+        // app's own write for an external change and reload it (a reload drops the live selection). The
+        // fix re-baselines the disk mtime after an autosave, exactly as a manual SAVE does.
+        let dir = std::env::temp_dir().join("xy_autosave_autoreopen_zzz");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("doc.txt");
+        std::fs::write(&path, "hello world").unwrap();
+
+        let mut e = Editor::new(typing_keymap());
+        e.run_command("AUTOREOPEN on");
+        e.run_command(&format!("open {}", path.display()));
+        e.poll_external_changes(); // first sight → baseline the mtime
+        e.run_command(r#"insert "X""#); // modify so the autosave pass writes
+        e.run_command("DW"); // define (select) the word under the caret
+        assert!(e.document().has_selection(), "precondition: a selection is active");
+        let sel = e.selection_text();
+
+        assert_eq!(e.autosave_now(), Ok(1), "autosave writes the modified file");
+        let notes = e.poll_external_changes();
+        assert!(notes.is_empty(), "autosave's own write must not look like an external change: {notes:?}");
+        assert!(e.document().has_selection(), "selection survives autosave + the AUTOREOPEN poll");
+        assert_eq!(e.selection_text(), sel, "the same text stays selected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_surfaces_os_write_errors_to_the_status() {
         // Real filesystem (not the virtual overlay): a path whose parent directory does not exist
         // makes the OS write fail — the error must reach the status line, not pass silently.
