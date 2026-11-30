@@ -1901,6 +1901,161 @@ mod menu_tests {
     }
 
     #[test]
+    fn wrap_on_mega_line_virtualizes_vertically() {
+        // #3: under WRAP on, an over-long line is a char-wrap GRID — shaped only over the rows near the
+        // vertical scroll, with offset mapping exact through the slice and the scroll crossing the
+        // mega-line's bottom into the following logical line.
+        let mut app = GuiApp::new();
+        assert!(app.editor.wrap(), "test needs WRAP on (the default)");
+        let long = "x".repeat(2_000_000);
+        app.editor.insert_str(&format!("head\n{long}\ntail\n"));
+        let (w, h) = (400usize, 300usize);
+        app.pane_view.canvas_px = (w, h);
+        app.pane_view.scroll_line = 1; // the mega-line (logical line 1)
+
+        // First build measures the advance and cosmic's EXACT char-wrap columns-per-row.
+        let _ = app.windowed_buffer(w, h);
+        let adv = app.win_hadvance;
+        assert!(adv > 0.1, "advance measured, got {adv}");
+        let cols = app.win_vcols.max(1); // cosmic's measured grid width (not a floor(w/adv) estimate)
+        assert!(cols > 1, "measured char-wrap columns, got {cols}");
+        let lh = app.line_height * app.render_scale;
+
+        // Scroll ~1000 rows down INTO the mega-line.
+        app.pane_view.scroll_line = 1;
+        app.pane_view.scroll_vertical = 1000.0 * lh;
+        let (buffer, win) = app.windowed_buffer(w, h);
+
+        let li = 1 - win.start_line; // the mega-line's index within the window
+        let hs = app.win_hslice[li].expect("the mega-line is vertically sliced under WRAP on");
+        assert_eq!(hs.full_bytes, 2_000_000);
+        assert_eq!(hs.byte_lo, 1000 * cols, "the slice starts at grid row 1000 = char 1000*cols");
+        assert!(hs.slice_bytes < 64 * 1024, "shapes only ~a screenful of rows, got {}", hs.slice_bytes);
+        assert_eq!(buffer.lines[li].text().len(), hs.slice_bytes, "cosmic holds only the row slice");
+        assert!(
+            (app.win_vorigin - 1000.0 * lh).abs() < lh,
+            "vertical origin = rows_above * lh, got {}",
+            app.win_vorigin
+        );
+        // The shaped slice char-wraps into ~its own row count (cols matches cosmic's char-wrap), proving
+        // the grid lines up with what cosmic lays out.
+        let rows = buffer.layout_runs().filter(|r| r.line_i == li).count();
+        assert!(rows > 0 && rows <= hs.slice_bytes / cols + 2, "slice wraps to a grid, rows={rows} cols={cols}");
+
+        // Offset mapping round-trips THROUGH the vertical slice.
+        let line_start = app.editor.doc(app.editor.active_index()).line_byte_range(1).0;
+        let off = line_start + hs.byte_lo + 50;
+        let cur = app.win_cursor_at(&win, off).expect("an in-window offset maps to a cursor");
+        assert_eq!(cur.index, 50, "cursor index is slice-relative (rebased by byte_lo)");
+        assert_eq!(app.win_rope_at(&win, cur), off, "cursor <-> rope round-trips through the vertical slice");
+
+        // Scrolling past the mega-line's bottom carries the top line to the FOLLOWING logical line.
+        let total_rows = 2_000_000usize.div_ceil(cols);
+        app.pane_view.scroll_line = 1;
+        app.pane_view.scroll_vertical = total_rows as f32 * lh + lh; // just past the mega-line's last row
+        let _ = app.windowed_buffer(w, h);
+        assert_eq!(app.pane_view.scroll_line, 2, "crossing the mega-line bottom lands on the next line (tail)");
+    }
+
+    #[test]
+    fn bf_scrolls_the_view_past_a_mega_line() {
+        // #3: `BF` (bottom-of-file) lands AFTER a mega-line. A logical-line follow check would see the
+        // caret's line as logically "in range" of the top (only a few logical lines down) and never
+        // scroll — while it's tens of thousands of visual rows below. The view must move PAST the
+        // mega-line to the end.
+        let mut app = GuiApp::new();
+        assert!(app.editor.wrap(), "test needs WRAP on");
+        let long = "x".repeat(2_000_000);
+        app.editor.insert_str(&format!("head\n{long}\ntail\nend\n")); // mega = logical line 1
+        let (w, h) = (400usize, 300usize);
+        app.pane_view.canvas_px = (w, h);
+        app.pane_view.scroll_line = 0; // viewing the very top (before the mega-line)
+        app.pane_view.scroll_vertical = 0.0;
+
+        app.editor.run_command("BF"); // caret → end of file (a short line AFTER the mega-line)
+        let caret = app.editor.doc(app.editor.active_index()).cursor();
+        let len = app.editor.doc(app.editor.active_index()).len();
+        assert!(caret >= len.saturating_sub(2), "BF moved the caret to the end (caret={caret}, len={len})");
+
+        app.pane_view.follow = true;
+        let _ = app.raster(w, h); // runs the follow snap + refine
+
+        assert!(
+            app.pane_view.scroll_line >= 2,
+            "after BF the view scrolled PAST the mega-line (scroll_line={}, should be ≥ 2)",
+            app.pane_view.scroll_line
+        );
+    }
+
+    #[test]
+    fn pgup_round_trips_through_a_mega_line() {
+        // #3: PgDn from the top THROUGH short lines into the mega-line, then PgUp back — PgUp must keep
+        // moving up (not wedge a few pages in). Mirrors the real file: short lines, a mega-line, more.
+        let mut app = GuiApp::new();
+        let long = "x".repeat(2_000_000);
+        app.editor.insert_str(&format!("a\nb\nc\n{long}\ntail1\ntail2\n")); // mega = logical line 3
+        let (w, h) = (400usize, 300usize);
+        app.pane_view.canvas_px = (w, h);
+        app.editor.run_command("BF"); // caret + view to the very BOTTOM (the tail lines, below the mega)
+        app.pane_view.follow = true;
+        let _ = app.raster(w, h);
+        let abs = |app: &GuiApp| app.pane_view.scroll_line as f64 * 1e12 + app.pane_view.scroll_vertical as f64;
+        let bottom = abs(&app);
+
+        // Now page UP from the bottom, up THROUGH the mega-line — every frame must progress toward the top
+        // (entering the mega from below, then paging up within it). Matches the GUI's 4-steps-per-frame.
+        let mut entered_mega = false;
+        let mut prev = abs(&app);
+        for i in 0..60 {
+            for _ in 0..4 {
+                app.page_move(false, false); // PgUp
+            }
+            let _ = app.raster(w, h);
+            if app.pane_view.scroll_line == 3 {
+                entered_mega = true;
+            }
+            let now = abs(&app);
+            assert!(
+                now < prev,
+                "PgUp frame #{i} wedged: abs {now} vs {prev} (scroll_line={}, scroll_vertical={})",
+                app.pane_view.scroll_line,
+                app.pane_view.scroll_vertical
+            );
+            prev = now;
+            if app.pane_view.scroll_line == 0 && app.pane_view.scroll_vertical == 0.0 {
+                break;
+            }
+        }
+        assert!(entered_mega, "PgUp entered the mega-line on the way up");
+        assert!(abs(&app) < bottom, "PgUp made overall upward progress from the bottom");
+    }
+
+    #[test]
+    fn wrap_on_scroll_up_enters_mega_line_from_below() {
+        // #3: from a short line just below the mega-line, scrolling UP must ENTER the mega-line at its
+        // bottom (the window excludes the mega as up-context, so cosmic can't retreat into it — the
+        // transition is explicit).
+        let mut app = GuiApp::new();
+        let long = "x".repeat(2_000_000);
+        app.editor.insert_str(&format!("head\n{long}\ntail\n")); // mega = logical line 1
+        let (w, h) = (400usize, 300usize);
+        app.pane_view.canvas_px = (w, h);
+        app.pane_view.scroll_line = 2; // the short "tail" line, just below the mega
+        app.pane_view.scroll_vertical = 0.0;
+        let _ = app.windowed_buffer(w, h); // measures cols
+        let lh = app.line_height * app.render_scale;
+
+        app.pane_view.scroll_vertical = -lh; // scroll one row UP, into the mega-line
+        let _ = app.windowed_buffer(w, h);
+        assert_eq!(app.pane_view.scroll_line, 1, "scrolling up off the short line enters the mega-line");
+        assert!(
+            app.pane_view.scroll_vertical > lh * 100.0,
+            "...near its BOTTOM (a deep scroll_vertical), got {}",
+            app.pane_view.scroll_vertical
+        );
+    }
+
+    #[test]
     #[cfg(feature = "lint")]
     fn spelling_underline_waits_for_word_completion() {
         // The word being typed (ending at the caret, no separator yet) must NOT be underlined; once a
@@ -2470,6 +2625,13 @@ struct HSlice {
     full_bytes: usize,
 }
 
+/// A logical line longer than this (bytes) is never handed to cosmic whole — cosmic shapes a
+/// `BufferLine` as an indivisible unit, so a multi-MB line would shape millions of glyphs on the first
+/// paint (seconds of freeze, OOM-scale layout memory). Over-long lines are windowed instead: #2
+/// horizontally under `WRAP off`, #3 vertically under `WRAP on`. 64 KiB is well inside the per-frame
+/// shaping budget the window already sustains, yet far above any real visible width/height.
+const MAX_LINE_SHAPE_BYTES: usize = 64 * 1024;
+
 /// A `MSG` message box on screen: the text, and an optional deadline after which it
 /// self-dismisses (`MSG /T:<secs>`).
 struct MessageBox {
@@ -2708,6 +2870,20 @@ const PANE_SB_W: f32 = 12.0;
 /// `line_count` logical lines at the given wrap ratio. Shared by the single-pane path and each split
 /// pane; mutates `view` on click/drag. `id_salt` disambiguates the interaction id per pane. The total
 /// visual extent is ESTIMATED (logical lines × wrap ratio) so the cost stays O(viewport).
+/// #3: when the scroll line is a virtualized mega-line, the `wrap_ratio` estimate can't represent its
+/// tens of thousands of rows, so the scrollbar is computed from these EXACT values instead. `before`/
+/// `after` are the (short) rows above/below the mega-line, `rows` its own grid rows, and `line` its
+/// logical index; the thumb then sizes/positions against the real total and a drag maps back into
+/// `scroll_vertical` within the mega-line.
+#[derive(Clone, Copy)]
+struct VMega {
+    line: usize,
+    before: f32,
+    rows: f32,
+    after: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_vscrollbar(
     ui: &egui::Ui,
     id_salt: u32,
@@ -2717,6 +2893,7 @@ fn draw_vscrollbar(
     line_height: f32,
     render_scale: f32,
     fg: (u8, u8, u8),
+    mega: Option<VMega>,
     view: &mut PaneView,
 ) {
     let total_logical = line_count.max(1) as f32;
@@ -2729,8 +2906,14 @@ fn draw_vscrollbar(
     // visible window each frame and denser/sparser-wrapping regions gave different wrap ratios.
     // Min thumb 24px, but never taller than the track — a very short pane makes `track_h < 24`, and
     // `clamp(24, track_h)` would then have min > max and PANIC (crashing from the render path).
+    // #3: a mega-line's real row count drives the thumb size (a tiny thumb against tens of thousands of
+    // rows), not the logical-line count.
+    let thumb_total = match mega {
+        Some(vm) => (vm.before + vm.rows + vm.after).max(1.0),
+        None => total_logical,
+    };
     let thumb_h =
-        (track_h * (visible / total_logical).clamp(0.0, 1.0)).clamp(24.0_f32.min(track_h), track_h);
+        (track_h * (visible / thumb_total).clamp(0.0, 1.0)).clamp(24.0_f32.min(track_h), track_h);
 
     // Interact BEFORE computing the position, so a drag can FREEZE the wrap ratio for its whole
     // duration. `wrap_ratio` is sampled per-frame from the visible window; letting the drag map
@@ -2753,10 +2936,18 @@ fn draw_vscrollbar(
     }
     let ratio = view.scroll_drag_ratio.unwrap_or(wrap_ratio).max(1.0);
 
-    let total = (total_logical * ratio).max(1.0); // estimated total visual rows (drives POSITION)
-    // Current scroll position in visual rows: whole logical lines above (× ratio) + the sub-line
-    // residual already scrolled within the window.
-    let pos_visual = view.scroll_line as f32 * ratio + view.scroll_vertical / lh_px;
+    // Total visual rows (drives POSITION) and the current position in them. For a mega-line these are the
+    // EXACT grid rows; otherwise the `wrap_ratio` estimate (whole logical lines above × ratio + residual).
+    let (total, pos_visual) = match mega {
+        Some(vm) => (
+            (vm.before + vm.rows + vm.after).max(1.0),
+            vm.before + view.scroll_vertical / lh_px, // scroll_line == vm.line here
+        ),
+        None => (
+            (total_logical * ratio).max(1.0),
+            view.scroll_line as f32 * ratio + view.scroll_vertical / lh_px,
+        ),
+    };
     let denom = (total - visible).max(1.0);
     let pos_frac = (pos_visual / denom).clamp(0.0, 1.0);
     let thumb_top = track.min.y + pos_frac * (track_h - thumb_h);
@@ -2779,9 +2970,28 @@ fn draw_vscrollbar(
                 // Map the dragged fraction (visual rows from the top) back to a logical line via the
                 // (frozen-during-drag) wrap-ratio estimate; `follow=false` + the next shape settle it.
                 let target_visual = f * denom;
-                view.scroll_line =
-                    ((target_visual / ratio).round() as usize).min((total_logical as usize).saturating_sub(1));
-                view.scroll_vertical = 0.0;
+                let last = (total_logical as usize).saturating_sub(1);
+                match mega {
+                    // Map the dragged row INTO the mega-line's grid (as `scroll_vertical`) when it lands
+                    // there, else onto the short line before/after it.
+                    Some(vm) if target_visual >= vm.before && target_visual < vm.before + vm.rows => {
+                        view.scroll_line = vm.line;
+                        view.scroll_vertical = (target_visual - vm.before) * lh_px;
+                    }
+                    Some(vm) if target_visual >= vm.before + vm.rows => {
+                        let after_idx = (target_visual - vm.before - vm.rows) as usize;
+                        view.scroll_line = (vm.line + 1 + after_idx).min(last);
+                        view.scroll_vertical = 0.0;
+                    }
+                    Some(_) => {
+                        view.scroll_line = (target_visual.max(0.0) as usize).min(last);
+                        view.scroll_vertical = 0.0;
+                    }
+                    None => {
+                        view.scroll_line = ((target_visual / ratio).round() as usize).min(last);
+                        view.scroll_vertical = 0.0;
+                    }
+                }
                 view.follow = false;
             }
         }
@@ -2987,6 +3197,15 @@ struct GuiApp {
     /// `hshift` (horizontal scroll, device px) handed to `draw_indented` for the current frame — the
     /// manual glyph path pans each line left by this, mirroring the `ed.draw` closure's `x - hshift`.
     draw_hshift: i32,
+    /// #3 WRAP-on virtualization. Columns per wrapped row (char-wrap grid: `floor(canvas_w / advance)`),
+    /// computed when an over-long WRAP-on line is in view. The mega-line is a grid — char `c` sits at
+    /// row `c / win_vcols`, column `c % win_vcols`.
+    win_vcols: usize,
+    /// #3. Device-px vertical origin of the virtualized start-line's slice this frame: `rows_above × lh`,
+    /// the height of the mega-line rows scrolled ABOVE the viewport top. cosmic is fed `scroll_vertical −
+    /// win_vorigin` (a sub-row residual) so it never has to lay out the skipped rows; the readback adds it
+    /// back. 0 when the start line isn't a virtualized over-long WRAP-on line.
+    win_vorigin: f32,
     /// Whether the Document ▸ Properties info box is showing.
     properties_open: bool,
     /// Whether the Help ▸ About box is showing.
@@ -3347,6 +3566,8 @@ impl GuiApp {
             win_hslice: Vec::new(),
             win_hadvance: 0.0,
             draw_hshift: 0,
+            win_vcols: 0,
+            win_vorigin: 0.0,
             properties_open: false,
             about_open: false,
             menu_nav: None,
@@ -3702,7 +3923,7 @@ impl GuiApp {
     /// margin each side) out of the rope. `O(window)` regardless of file size: one rope
     /// slice + decode + two index scans, all over a few-dozen-line span. The margin must
     /// be ≥ a page so a single PgDn/PgUp lands inside the same window.
-    fn compute_window(&mut self, h: usize) -> DocWindow {
+    fn compute_window(&mut self, w: usize, h: usize) -> DocWindow {
         // `h` is in PIXELS; the row count uses the pixel line height (= logical rows).
         let visible = ((h as f32 / (self.line_height * self.render_scale)).floor() as usize).max(1);
         let margin = visible; // one screen each side — covers a full page jump
@@ -3712,6 +3933,17 @@ impl GuiApp {
         }
         let mut start_line = self.pane_view.scroll_line.saturating_sub(margin);
         let mut end_line = (self.pane_view.scroll_line + visible + margin).min(total);
+        // #3: when the scroll line is a virtualized mega-line, the viewport top sits at a ROW deep inside
+        // it — anchor the byte budget there (not at the line's far-away start) so the up-budget stays in
+        // the line while deep, and the down-budget reaches the lines FOLLOWING the mega-line near its tail.
+        let intra = if self.is_mega_line(self.pane_view.scroll_line) {
+            let lh = (self.line_height * self.render_scale).max(1.0);
+            let cols = self.vcols_for(w);
+            let rows_above = (self.pane_view.scroll_vertical / lh).floor().max(0.0) as usize;
+            rows_above.saturating_mul(cols).min(self.line_byte_len(self.pane_view.scroll_line))
+        } else {
+            0
+        };
         let doc = self.editor.doc(self.editor.active_index());
         // Cap the window's BYTE extent, not just its logical-line count. A logical-line margin pulls
         // MEGABYTES into every frame's shaping on paragraph-formatted files (one "line" can be a
@@ -3722,8 +3954,21 @@ impl GuiApp {
         // the visible rows are always covered; the up budget is just smooth-scroll context.
         const WIN_UP_BYTES: usize = 48 * 1024;
         const WIN_DOWN_BYTES: usize = 64 * 1024;
-        let anchor = doc.line_byte_range(self.pane_view.scroll_line).0;
+        let anchor = doc.line_byte_range(self.pane_view.scroll_line).0 + intra;
         start_line = start_line.max(doc.line_at_byte(anchor.saturating_sub(WIN_UP_BYTES)));
+        // #3: never pull a mega-line that sits ABOVE the scroll line into the window as up-context. It
+        // would enter as a 1-row stub (its real rows are windowed out), and cosmic's compressed vertical
+        // layout + the follow's scroll readback would then snap right back onto it (the `BF`-collapses-to-
+        // the-mega-line bug). Start the window just AFTER the nearest such mega-line. When the scroll line
+        // IS the mega-line (we're deep inside it) this never triggers — it's not ABOVE itself.
+        if start_line < self.pane_view.scroll_line {
+            for l in (start_line..self.pane_view.scroll_line).rev() {
+                if self.is_mega_line(l) {
+                    start_line = l + 1;
+                    break;
+                }
+            }
+        }
         let down = doc.line_at_byte((anchor + WIN_DOWN_BYTES).min(doc.len())) + 1;
         end_line = end_line.min(down.max(self.pane_view.scroll_line + 1)).min(total);
         let start_byte = doc.line_byte_range(start_line).0;
@@ -4118,38 +4363,47 @@ impl GuiApp {
         if display.ends_with('\n') && !win.at_eof {
             segs.pop();
         }
-        // See the per-line guard below. 64 KiB is comfortably inside the per-frame shaping budget the
-        // window already sustains (its WIN_*_BYTES span reaches ~112 KiB across lines) yet far above any
-        // real visible width, so ordinary files never reach it and shape exactly as before.
-        const MAX_LINE_SHAPE_BYTES: usize = 64 * 1024;
-        // #2: for `WRAP off`, when an over-long line is present, measure the true monospace cell width and
-        // the horizontal byte window around `scroll_h`, so that line is shaped only over its visible span.
+        // See the per-line guard below (and the module `MAX_LINE_SHAPE_BYTES`).
         let wrap_off = !self.editor.wrap();
         let over_long = segs.iter().any(|&(a, b)| b - a > MAX_LINE_SHAPE_BYTES);
-        let (hslice_lo, hslice_hi) = if wrap_off && over_long {
-            // True cell width (not the ×0.6 estimate), so the scrollbar reaches exactly the line end.
+        if over_long {
+            // Measure the true cell width (not the ×0.6 estimate) — #2 needs it for the horizontal
+            // scrollbar extent, #3 for the char-wrap grid, so geometry matches cosmic's own layout.
             let mut mb = Buffer::new(&mut self.font_system, metrics);
             mb.set_text("00000000", &mono(), Shaping::Advanced, None);
             mb.shape_until_scroll(&mut self.font_system, false);
-            let adv = mb
+            self.win_hadvance = mb
                 .layout_runs()
                 .next()
                 .map(|r| r.line_w / 8.0)
                 .filter(|v| *v > 0.1)
                 .unwrap_or((self.font_size * s * 0.6).max(1.0));
-            self.win_hadvance = adv;
-            // Byte columns double as cells (exact for ASCII). A generous margin absorbs a frame of
-            // scroll/typing and keeps the on-screen caret inside the shaped slice.
+            // #3: cosmic's EXACT char-wrap columns for this width (not `floor(w/advance)`), so the grid
+            // slice and every geometry consumer agree with what cosmic lays out.
+            if self.editor.wrap() {
+                self.measure_wrap_cols(w);
+            }
+        } else if self.win_hadvance <= 0.1 {
+            self.win_hadvance = (self.font_size * s * 0.6).max(1.0);
+        }
+        // #2: WRAP-off horizontal byte window around `scroll_h` (byte columns = cells, exact for ASCII).
+        // A generous margin absorbs a frame of scroll/typing and keeps the on-screen caret in the slice.
+        let (hslice_lo, hslice_hi) = if wrap_off && over_long {
             const HMARGIN: usize = 512;
+            let adv = self.win_hadvance;
             let vis = ((w as f32 / adv).ceil() as usize).max(1);
             let left = (self.pane_view.scroll_h / adv).floor().max(0.0) as usize;
             (left.saturating_sub(HMARGIN), left + vis + HMARGIN)
         } else {
-            if self.win_hadvance <= 0.1 {
-                self.win_hadvance = (self.font_size * s * 0.6).max(1.0);
-            }
             (0, 0)
         };
+        // #3: WRAP-on char-wrap grid — columns per row, viewport row count, and a vertical row margin.
+        let vcols = self.vcols_for(w);
+        let lh = (self.line_height * s).max(1.0);
+        let vis_rows = ((h as f32 / lh).ceil() as usize).max(1);
+        const VMARGIN_ROWS: usize = 8;
+        let (v_scroll_line, v_scroll_vert) = (self.pane_view.scroll_line, self.pane_view.scroll_vertical);
+        self.win_vorigin = 0.0; // set below if the start line is a virtualized mega-line
         let mut hslices: Vec<Option<HSlice>> = vec![None; segs.len()];
         let mut new_lines: Vec<BufferLine> = Vec::with_capacity(segs.len());
         let mut new_sigs: Vec<u64> = Vec::with_capacity(segs.len());
@@ -4163,8 +4417,10 @@ impl GuiApp {
             //   • `WRAP off` (#2): shape only the horizontal byte window `[text_lo, text_hi)` that tracks
             //     `scroll_h`, recorded in `hslices[li]` so caret/hit/draw rebase by it — the whole line
             //     is reachable by scrolling, always shaping ~a screenful.
-            //   • `WRAP on` (#1): no horizontal axis to window and word-wrap points are sequential, so
-            //     fall back to the first `MAX_LINE_SHAPE_BYTES` (tail not shown until a future wrap-on fix).
+            //   • `WRAP on` (#3): force CHAR-wrap (deterministic grid) and shape only the rows near the
+            //     viewport — char `c` is at row `c / vcols`, so row R is chars `[R·vcols, (R+1)·vcols)`.
+            //     `byte_lo` is the first shown row's char offset; the cursor rebase (`±byte_lo`) and the
+            //     scroll origin (`win_vorigin`) carry the vertical window, so caret/hit stay exact.
             let full_len = b - a;
             let (text_lo, text_hi) = if full_len > MAX_LINE_SHAPE_BYTES {
                 if wrap_off {
@@ -4179,11 +4435,29 @@ impl GuiApp {
                     hslices[li] = Some(HSlice { byte_lo: lo - a, slice_bytes: hi - lo, full_bytes: full_len });
                     (lo, hi)
                 } else {
-                    let mut cap = a + MAX_LINE_SHAPE_BYTES;
-                    while cap > a && !display.is_char_boundary(cap) {
-                        cap -= 1;
+                    let g = win.start_line + li;
+                    // Rows of THIS line above the viewport top: for the scroll line, the scrolled-into
+                    // row; for a line below the top, 0 (show from its first row); for a line ABOVE the top
+                    // (scrolled past, off-screen), a 1-row stub is enough — cosmic scrolls past it.
+                    let rows_above = if g == v_scroll_line {
+                        (v_scroll_vert / lh).floor().max(0.0) as usize
+                    } else {
+                        0
+                    };
+                    let rows_needed = if g < v_scroll_line { 1 } else { vis_rows + VMARGIN_ROWS };
+                    let mut lo = (a + rows_above.saturating_mul(vcols)).min(b);
+                    let mut hi = (lo + rows_needed.saturating_mul(vcols)).min(b);
+                    while lo > a && !display.is_char_boundary(lo) {
+                        lo -= 1;
                     }
-                    (a, cap)
+                    while hi < b && !display.is_char_boundary(hi) {
+                        hi += 1;
+                    }
+                    hslices[li] = Some(HSlice { byte_lo: lo - a, slice_bytes: hi - lo, full_bytes: full_len });
+                    if g == v_scroll_line {
+                        self.win_vorigin = rows_above as f32 * lh;
+                    }
+                    (lo, hi)
                 }
             } else {
                 (a, b)
@@ -4249,7 +4523,12 @@ impl GuiApp {
         // right edge; the horizontal scrollbar reaches the overflow. `WRAP on` (default) wraps to text
         // width. cosmic's default is `WordOrGlyph`, set explicitly so a toggle takes effect.
         if self.editor.wrap() {
-            buffer.set_wrap(Wrap::WordOrGlyph);
+            // #3: force CHARACTER wrap when a mega-line is present so wrapped rows are a deterministic,
+            // column-aligned grid (`row = char / vcols`) the vertical window can index in O(1); word-wrap
+            // points are sequential and can't be jumped to. Only over-long lines trigger this, and their
+            // neighbours in the window are short (they don't wrap), so word-vs-char wrap is invisible for
+            // normal content. Ordinary files keep `WordOrGlyph`.
+            buffer.set_wrap(if over_long { Wrap::Glyph } else { Wrap::WordOrGlyph });
             buffer.set_size(Some(w as f32), Some(h as f32));
         } else {
             buffer.set_wrap(Wrap::None);
@@ -4266,10 +4545,39 @@ impl GuiApp {
     /// cosmic buffer for it, and apply the scroll (translated to window-local space,
     /// then normalized back to global). Returns the shaped buffer and its window.
     fn windowed_buffer(&mut self, w: usize, h: usize) -> (Buffer, DocWindow) {
-        let win = self.compute_window(h);
+        // #3: up-transition INTO a mega-line from the short line just below it. `compute_window` excludes
+        // a mega-line sitting above the scroll line, so cosmic can't retreat into it — a negative
+        // `scroll_vertical` would just clamp at 0 and wedge. Enter the mega-line at its BOTTOM instead
+        // (the symmetric counterpart of `normalize_mega_scroll`'s down-transition). No-op for normal files.
+        if self.pane_view.scroll_vertical < 0.0
+            && self.pane_view.scroll_line > 0
+            && !self.is_mega_line(self.pane_view.scroll_line)
+            && self.is_mega_line(self.pane_view.scroll_line - 1)
+        {
+            let cols = self.measure_wrap_cols(w).max(1);
+            let lh = (self.line_height * self.render_scale).max(1.0);
+            let prev = self.pane_view.scroll_line - 1;
+            let total_rows = self.line_byte_len(prev).div_ceil(cols).max(1);
+            self.pane_view.scroll_line = prev;
+            self.pane_view.scroll_vertical += total_rows as f32 * lh; // was negative → near the mega's bottom
+        }
+        // If the scroll line is a virtualized mega-line, measure the cell width AND cosmic's exact
+        // char-wrap columns up front, so `compute_window` (which runs before `build_window_cosmic`) can
+        // grid-index the line with the same geometry cosmic lays out.
+        if self.is_mega_line(self.pane_view.scroll_line) {
+            self.win_hadvance = self.measure_mono_advance();
+            self.measure_wrap_cols(w);
+        }
+        let win = self.compute_window(w, h);
         let mut buffer = self.build_window_cosmic(w, h, &win);
+        // #3: `build_window_cosmic` set `win_vorigin` = the height of the mega-line rows scrolled ABOVE the
+        // viewport (0 otherwise). cosmic only holds the visible-row SLICE, so feed it the sub-slice
+        // RESIDUAL, not the full `scroll_vertical` (which spans the whole mega-line); add the origin back
+        // on readback. For a normal line `win_vorigin` is 0 and this is the original behaviour.
+        let vorigin = self.win_vorigin;
         let rel = self.pane_view.scroll_line.saturating_sub(win.start_line);
-        buffer.set_scroll(Scroll::new(rel, self.pane_view.scroll_vertical, 0.0));
+        let cosmic_v = self.pane_view.scroll_vertical - vorigin;
+        buffer.set_scroll(Scroll::new(rel, cosmic_v, 0.0));
         buffer.shape_until_scroll(&mut self.font_system, false);
         // `WRAPINDENT`/`WRAPHANG`: narrow the indented lines + build the offset tables so EVERY consumer
         // of the windowed buffer (vertical motion, visual line-edge, hit-test) reads the same wrapped
@@ -4280,13 +4588,50 @@ impl GuiApp {
         // against the FINAL (narrowed, cached) layout — otherwise the drawn caret drifts off-screen at
         // the file's end (`refresh_wrap_indent` also rebuilds `wi_rows` for the settled scroll). When no
         // line is narrowed this second pass is a cheap no-op (nothing dirty, nothing to rebuild).
-        buffer.set_scroll(Scroll::new(rel, self.pane_view.scroll_vertical, 0.0));
+        buffer.set_scroll(Scroll::new(rel, cosmic_v, 0.0));
         buffer.shape_until_scroll(&mut self.font_system, false);
         let s = buffer.scroll();
         self.pane_view.scroll_line = win.start_line + s.line;
-        self.pane_view.scroll_vertical = s.vertical;
+        self.pane_view.scroll_vertical = vorigin + s.vertical; // #3: re-add the windowed-out rows' height
+        self.normalize_mega_scroll(w); // #3: carry across a mega-line's top/bottom into neighbouring lines
         self.refresh_wrap_indent(&mut buffer, &win, w as f32);
         (buffer, win)
+    }
+
+    /// #3: keep `scroll_vertical` inside the current scroll line's wrapped height when that line is a
+    /// virtualized mega-line, carrying any overflow/underflow across its top/bottom into the neighbouring
+    /// LOGICAL lines — the normalization cosmic does for a normal line, which it can't do for the mega-line
+    /// because it only ever holds a slice. No-op for a normal scroll line. A neighbour's height is
+    /// approximated as one row (the mega-line's siblings are short); an adjacent mega-line is left to the
+    /// next frame's own normalization.
+    fn normalize_mega_scroll(&mut self, w: usize) {
+        if !self.is_mega_line(self.pane_view.scroll_line) {
+            // Underflow out of a NORMAL line is already cosmic's job; nothing to do.
+            self.pane_view.scroll_vertical = self.pane_view.scroll_vertical.max(0.0);
+            return;
+        }
+        let lh = (self.line_height * self.render_scale).max(1.0);
+        let cols = self.vcols_for(w);
+        let total = self.editor.doc(self.editor.active_index()).line_count().max(1);
+        let full = self.line_byte_len(self.pane_view.scroll_line);
+        let total_rows = full.div_ceil(cols.max(1)).max(1);
+        let total_h = total_rows as f32 * lh;
+        if self.pane_view.scroll_vertical >= total_h {
+            if self.pane_view.scroll_line + 1 < total {
+                // Scrolled past the mega-line's bottom → the following logical line becomes the top line.
+                self.pane_view.scroll_line += 1;
+                self.pane_view.scroll_vertical -= total_h;
+            } else {
+                // The mega-line is the LAST line — clamp so its final row stays on screen (no scroll into
+                // the void past EOF).
+                self.pane_view.scroll_vertical = (total_h - lh).max(0.0);
+            }
+        } else if self.pane_view.scroll_vertical < 0.0 && self.pane_view.scroll_line > 0 {
+            // Scrolled above the mega-line's top → the preceding logical line becomes the top line.
+            self.pane_view.scroll_line -= 1;
+            self.pane_view.scroll_vertical += lh;
+        }
+        self.pane_view.scroll_vertical = self.pane_view.scroll_vertical.max(0.0);
     }
 
     /// Run [`build_wrap_indent`](Self::build_wrap_indent) when `WRAPINDENT` is on, else clear its
@@ -4503,10 +4848,129 @@ impl GuiApp {
         self.win_hslice.get(line).copied().flatten()
     }
 
-    /// #2: device-px x-origin for window line `line` — the shaped slice begins at byte column
-    /// `byte_lo`, so its glyphs/caret draw `byte_lo × advance` to the right of cosmic's local x.
-    /// Zero for a normally-shaped line (no slice).
+    /// #2/#3: measure the true monospace cell width (device px) from the editor font, by shaping a short
+    /// run and dividing. Used for the horizontal scrollbar extent (#2) and the char-wrap grid (#3), so
+    /// geometry matches the glyphs cosmic actually lays out rather than the `×0.6` estimate.
+    fn measure_mono_advance(&mut self) -> f32 {
+        let scale = self.render_scale;
+        let metrics = Metrics::new(self.font_size * scale, self.line_height * scale);
+        let fam = self.editor_render_family();
+        let (e_weight, e_style) = editor_cosmic_style(self.editor.editor_font_style());
+        let attrs = match &fam {
+            Some(n) => Attrs::new().family(Family::Name(n)),
+            None => Attrs::new().family(Family::Monospace),
+        }
+        .weight(e_weight)
+        .style(e_style);
+        let mut mb = Buffer::new(&mut self.font_system, metrics);
+        mb.set_text("00000000", &attrs, Shaping::Advanced, None);
+        mb.shape_until_scroll(&mut self.font_system, false);
+        mb.layout_runs()
+            .next()
+            .map(|r| r.line_w / 8.0)
+            .filter(|v| *v > 0.1)
+            .unwrap_or((self.font_size * scale * 0.6).max(1.0))
+    }
+
+    /// #3: rope byte length of logical line `l` in the active document.
+    fn line_byte_len(&self, l: usize) -> usize {
+        let doc = self.editor.doc(self.editor.active_index());
+        let (s, e) = doc.line_byte_range(l);
+        e.saturating_sub(s)
+    }
+
+    /// #3: is logical line `l` an over-long line that WRAP-on virtualizes into a char-wrap grid?
+    fn is_mega_line(&self, l: usize) -> bool {
+        self.editor.wrap() && self.line_byte_len(l) > MAX_LINE_SHAPE_BYTES
+    }
+
+    /// #3: columns per wrapped row of the char-wrap grid. Reads the value MEASURED from cosmic this frame
+    /// (`win_vcols`) — the mega-line's geometry (which char is on which row/column) MUST match cosmic's
+    /// own `Wrap::Glyph` exactly, and a `floor(w/advance)` estimate can be off by a column, which throws
+    /// the row off by hundreds over a multi-MB offset. Falls back to the estimate only before the first
+    /// measurement. Char `c` lives at row `c / cols`, column `c % cols`.
+    fn vcols_for(&self, w: usize) -> usize {
+        if self.win_vcols > 0 {
+            return self.win_vcols;
+        }
+        let adv = if self.win_hadvance > 0.1 { self.win_hadvance } else { (self.font_size * self.render_scale * 0.6).max(1.0) };
+        ((w as f32 / adv).floor() as usize).max(1)
+    }
+
+    /// #3: MEASURE cosmic's exact columns-per-row for the char-wrap grid at canvas width `w` — shape a
+    /// run longer than one row under `Wrap::Glyph` and count the glyphs cosmic put on row 0. This is the
+    /// authoritative `vcols`; the `floor(w/advance)` estimate is only a bootstrap. Stores into `win_vcols`.
+    fn measure_wrap_cols(&mut self, w: usize) -> usize {
+        let scale = self.render_scale;
+        let metrics = Metrics::new(self.font_size * scale, self.line_height * scale);
+        let fam = self.editor_render_family();
+        let (e_weight, e_style) = editor_cosmic_style(self.editor.editor_font_style());
+        let attrs = match &fam {
+            Some(n) => Attrs::new().family(Family::Name(n)),
+            None => Attrs::new().family(Family::Monospace),
+        }
+        .weight(e_weight)
+        .style(e_style);
+        let adv = if self.win_hadvance > 0.1 { self.win_hadvance } else { (self.font_size * scale * 0.6).max(1.0) };
+        let est = ((w as f32 / adv).ceil() as usize).max(1);
+        let n = est * 2 + 10; // comfortably longer than one row so it wraps at least once
+        let mut mb = Buffer::new(&mut self.font_system, metrics);
+        mb.set_wrap(Wrap::Glyph);
+        mb.set_size(Some(w as f32), Some((self.line_height * scale * 2.0).max(1.0)));
+        mb.set_text(&"0".repeat(n), &attrs, Shaping::Advanced, None);
+        mb.shape_until_scroll(&mut self.font_system, false);
+        let cols = mb.layout_runs().next().map(|r| r.glyphs.len()).unwrap_or(est).max(1);
+        self.win_vcols = cols;
+        cols
+    }
+
+    /// #3: the caret's grid ROW within its logical line when that line is the virtualized mega-line —
+    /// `byte_col / cols`, computed from the rope offset so it's exact even when the caret sits outside the
+    /// shaped slice. `None` when the caret isn't on the current scroll line's mega-line.
+    fn caret_mega_row(&self, win: &DocWindow, doc_cursor: usize, w: usize) -> Option<usize> {
+        if !self.is_mega_line(self.pane_view.scroll_line) {
+            return None;
+        }
+        let cols = self.vcols_for(w);
+        let doc = self.editor.doc(self.editor.active_index());
+        let g = doc.decoded_offset_from(doc_cursor, win.start_byte, win.start_decoded);
+        let wd = g.checked_sub(win.start_decoded)?;
+        if wd > win.decoded_len {
+            return None;
+        }
+        let disp = decoded_to_display(wd, &win.cr);
+        // The scroll line's start in the window display (window line = scroll_line − start_line).
+        let wl = self.pane_view.scroll_line.checked_sub(win.start_line)?;
+        let line_start = if wl > 0 { *win.nl.get(wl - 1)? + 1 } else { 0 };
+        let col_full = disp.checked_sub(line_start)?;
+        Some(col_full / cols.max(1))
+    }
+
+    /// #3: mega-line metrics for the vertical scrollbar, when the scroll line IS a virtualized mega-line
+    /// (the case where the thumb/drag must reflect its grid rows, not the logical-line estimate). The
+    /// short lines above/below are approximated as one row each (they are short by definition).
+    fn vmega_for_scrollbar(&mut self) -> Option<VMega> {
+        let sl = self.pane_view.scroll_line;
+        if !self.is_mega_line(sl) {
+            return None;
+        }
+        let w = self.pane_view.canvas_px.0;
+        let cols = self.measure_wrap_cols(w).max(1);
+        let line_count = self.editor.doc(self.editor.active_index()).line_count().max(1);
+        let rows = self.line_byte_len(sl).div_ceil(cols).max(1) as f32;
+        Some(VMega { line: sl, before: sl as f32, rows, after: line_count.saturating_sub(sl + 1) as f32 })
+    }
+
+    /// #2: device-px x-origin for window line `line` — a WRAP-off horizontal slice begins at byte column
+    /// `byte_lo`, so its glyphs/caret draw `byte_lo × advance` to the right of cosmic's local x. Zero for
+    /// a normally-shaped line. #3: a WRAP-on slice is a VERTICAL window — it begins at column 0 of its
+    /// first row (the rows above are what's windowed out, handled by the scroll origin), so its x-origin
+    /// is 0; `byte_lo` there is a row-start offset, consumed by the cursor rebase (`to_slice/full_cursor`),
+    /// not an x shift.
     fn hoff(&self, line: usize) -> f32 {
+        if self.editor.wrap() {
+            return 0.0;
+        }
         self.hslice_of(line).map_or(0.0, |s| s.byte_lo as f32 * self.win_hadvance)
     }
 
@@ -5030,11 +5494,43 @@ impl GuiApp {
         // logical lines a poor proxy for screen rows).
         let mut center_offscreen = false;
         if self.pane_view.follow {
-            let cline = self.editor.doc(self.editor.active_index()).line().saturating_sub(1);
+            let doc = self.editor.doc(self.editor.active_index());
+            let cline = doc.line().saturating_sub(1);
+            let caret = doc.cursor();
+            let line_start = doc.line_byte_range(cline).0;
+            // #3: a mega-line is ONE logical line spanning tens of thousands of rows, so the logical-line
+            // snap below can't position within it (and a far-jump recentre could even land BEFORE it,
+            // where neither follow fires). Snap by GRID ROW instead: put the caret's row on screen, then
+            // the grid follow refine centres it. Fixes `BF`/`JMP`/far caret jumps into a mega-line.
+            if self.is_mega_line(cline) {
+                // Measure cosmic's exact grid width now (this runs before `windowed_buffer` refreshes it,
+                // and the caret may be jumping in from a non-mega scroll line where it's stale).
+                let cols = self.measure_wrap_cols(w).max(1);
+                let lh = (self.line_height * self.render_scale).max(1.0);
+                let row = caret.saturating_sub(line_start) / cols;
+                let on_line = self.pane_view.scroll_line == cline;
+                let top_row = if on_line { (self.pane_view.scroll_vertical / lh).floor() as usize } else { 0 };
+                if !on_line || row < top_row || row >= top_row + visible_rows {
+                    self.pane_view.scroll_line = cline;
+                    self.pane_view.scroll_vertical = (row as f32 - visible_rows as f32 * 0.40).max(0.0) * lh;
+                }
+                self.center_caret = false;
+                // fall through to the snap-skipping tail (no logical snap for a mega-line)
+            } else {
             let top = self.pane_view.scroll_line;
             let bot = self.pane_view.scroll_line + visible_rows;
-            let offscreen = cline < top || cline >= bot;
-            if offscreen {
+            // #3: a mega-line BETWEEN the viewport and the caret makes logical lines a useless proxy for
+            // screen rows (one line = tens of thousands of rows) — the caret can be logically "in range"
+            // yet tens of thousands of rows off screen (the `BF`-past-a-mega-line bug). Detect it (bounded
+            // scan) and snap the caret's line to the TOP, since the logical recenter below would land
+            // inside/before the mega-line and never reach the caret.
+            let (lo, hi) = (top.min(cline), top.max(cline));
+            let mega_between = (lo..=hi.min(lo + 4096)).any(|l| self.is_mega_line(l));
+            let offscreen = cline < top || cline >= bot || mega_between;
+            if mega_between {
+                self.pane_view.scroll_line = cline;
+                self.pane_view.scroll_vertical = 0.0;
+            } else if offscreen {
                 // Scroll MINIMALLY to bring the caret to the nearest edge — so stepping just past the
                 // top/bottom scrolls one line and the caret stays at that edge — but RECENTER on a far
                 // jump (more than a page out, e.g. go-to-end) so the caret lands with context. A FIND
@@ -5050,8 +5546,9 @@ impl GuiApp {
                 };
                 self.pane_view.scroll_vertical = 0.0;
             }
-            center_offscreen = self.center_caret && offscreen;
+            center_offscreen = self.center_caret && offscreen && !mega_between;
             self.center_caret = false; // one-shot: consumed whether or not it triggered a scroll
+            }
         }
 
         // Keep the "current" FIND match synced with the LIVE caret this very frame (the dialog's
@@ -5083,7 +5580,22 @@ impl GuiApp {
 
         // Follow refine: scroll in VISUAL (wrapped) space so the caret's row is visible.
         if self.pane_view.follow {
-            if let Some(c) = cursor {
+            // #3: cosmic's follow can't reach a row outside the mega-line's shaped slice, and its readback
+            // would collapse the virtualized `scroll_vertical` (cosmic only holds the slice). Do a grid
+            // follow instead: if the caret's true row is off-screen, re-aim `scroll_vertical` at it (the
+            // NEXT frame's `windowed_buffer` re-virtualizes around the new position — a 1-frame settle).
+            if self.is_mega_line(self.pane_view.scroll_line) {
+                if let Some(row) = self.caret_mega_row(&win, doc_cursor, w) {
+                    let lh = (self.line_height * self.render_scale).max(1.0);
+                    let vis_rows = ((h as f32 / lh).floor() as usize).max(1);
+                    let top = (self.pane_view.scroll_vertical / lh).floor() as usize;
+                    if row < top || row >= top + vis_rows {
+                        let aim = (row as f32 - vis_rows as f32 * 0.40).max(0.0);
+                        self.pane_view.scroll_vertical = aim * lh;
+                    }
+                }
+                self.pane_view.follow = false;
+            } else if let Some(c) = cursor {
                 buffer.shape_until_cursor(&mut self.font_system, c, false);
                 let s = buffer.scroll();
                 self.pane_view.scroll_line = win.start_line + s.line;
@@ -5114,14 +5626,21 @@ impl GuiApp {
         // above them" report (worst on fractional-DPI displays, where the residual is largest — and why
         // it shows on some machines but not others). Reshape so `cursor_position` and the draw below both
         // read the snapped layout. Guarded on a real residual, so it's a no-op once settled (e.g. idle).
+        // #3: skip the cosmic re-scroll on a mega-line — feeding cosmic the full `scroll_vertical` (which
+        // spans the whole mega-line) would clamp to the slice and collapse the position. The sub-pixel
+        // band alignment it fixes is a minor cosmetic concern on a data blob; just round in place instead.
         let snapped = self.pane_view.scroll_vertical.round();
         if (snapped - self.pane_view.scroll_vertical).abs() > 0.01 {
-            let rel = self.pane_view.scroll_line.saturating_sub(win.start_line);
-            buffer.set_scroll(Scroll::new(rel, snapped, 0.0));
-            buffer.shape_until_scroll(&mut self.font_system, false);
-            let s = buffer.scroll();
-            self.pane_view.scroll_line = win.start_line + s.line;
-            self.pane_view.scroll_vertical = s.vertical;
+            if self.is_mega_line(self.pane_view.scroll_line) {
+                self.pane_view.scroll_vertical = snapped;
+            } else {
+                let rel = self.pane_view.scroll_line.saturating_sub(win.start_line);
+                buffer.set_scroll(Scroll::new(rel, snapped, 0.0));
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                let s = buffer.scroll();
+                self.pane_view.scroll_line = win.start_line + s.line;
+                self.pane_view.scroll_vertical = s.vertical;
+            }
         }
         // `WRAPINDENT`/`WRAPHANG`: rebuild the hanging-indent offset tables for the settled scroll —
         // after the follow refine, so `wi_rows` matches the final layout the caret/rects/draw below read.
@@ -5178,21 +5697,41 @@ impl GuiApp {
         // `WRAPINDENT`: shift by the caret row's hanging-indent offset so it sits with its text.
         let mut caret_px = cursor.and_then(|c| {
             if self.hslice_of(c.line).is_some() {
-                // #2: on a sliced over-long line the caret may sit OUTSIDE the shaped slice (cosmic
-                // clamped it to the slice edge). Derive its x from the TRUE byte column (monospace:
-                // col × advance) instead, so the follow logic below scrolls straight to a far caret
-                // (e.g. `End` on a 6 MB line) in ONE step rather than crawling the view there frame by
-                // frame. `y` still comes from cosmic (the line's row top). No bidi on these giant data
-                // lines, so the CARETMOTION-visual refinement doesn't apply.
+                // On a sliced over-long line the caret may sit OUTSIDE the shaped slice (cosmic clamps it
+                // to the slice edge), so derive its geometry from the TRUE byte column within the full
+                // line — the follow below then scrolls to a far caret in ONE step, not a frame-by-frame
+                // crawl. No bidi on these giant data lines, so the CARETMOTION-visual refinement is moot.
                 let doc = self.editor.doc(self.editor.active_index());
                 let g = doc.decoded_offset_from(doc_cursor, win.start_byte, win.start_decoded);
                 let wd = g.saturating_sub(win.start_decoded).min(win.decoded_len);
                 let disp = decoded_to_display(wd, &win.cr);
                 let line_start = if c.line > 0 { win.nl[c.line - 1] + 1 } else { 0 };
-                let col = disp.saturating_sub(line_start) as f32;
-                buffer
-                    .cursor_position(&c)
-                    .map(|(_x, y)| (col * self.win_hadvance + self.wi_offset_at_y(y), y))
+                let col_full = disp.saturating_sub(line_start);
+                let lh = (self.line_height * self.render_scale).max(1.0);
+                if self.editor.wrap() {
+                    // #3 WRAP-on char-wrap grid. When the caret is INSIDE the shaped slice, use cosmic's
+                    // EXACT glyph geometry (viewport-relative `cursor_position`) — the `col × advance` grid
+                    // drifts a fraction of a cell per column against cosmic's own layout, enough to miss by
+                    // a char. Outside the slice (mid-follow, before the view settles) cosmic clamps to the
+                    // edge, so fall back to grid math there: absolute buffer y is `row·lh`, on-screen y is
+                    // `row·lh − scroll_vertical` (the full scroll, else off by the sub-row residual).
+                    let cols = self.vcols_for(self.pane_view.canvas_px.0).max(1);
+                    let in_slice = self
+                        .hslice_of(c.line)
+                        .is_some_and(|s| col_full >= s.byte_lo && col_full < s.byte_lo + s.slice_bytes);
+                    if in_slice {
+                        buffer.cursor_position(&c).map(|(x, y)| (x + self.wi_offset_at_y(y), y))
+                    } else {
+                        let y = (col_full / cols) as f32 * lh - self.pane_view.scroll_vertical;
+                        let x = (col_full % cols) as f32 * self.win_hadvance;
+                        Some((x + self.wi_offset_at_y(y), y))
+                    }
+                } else {
+                    // #2 WRAP-off: the line is one visual row; x = full column × advance, y from cosmic.
+                    buffer
+                        .cursor_position(&c)
+                        .map(|(_x, y)| (col_full as f32 * self.win_hadvance + self.wi_offset_at_y(y), y))
+                }
             } else {
                 let hoff = self.hoff(c.line);
                 buffer.cursor_position(&c).map(|(x, y)| {
@@ -6339,6 +6878,46 @@ impl GuiApp {
         let visible = ((h as f32 / lh_px).floor() as usize).max(1);
         // Two fewer than a screenful so the last couple of rows carry over for continuity.
         let page = visible.saturating_sub(2).max(1) as f32;
+
+        // #3: PgUp from the short line DIRECTLY below a mega-line must ENTER the mega at its bottom —
+        // normal page_move uses cosmic scroll, which can't cross up into the mega (it's excluded from the
+        // window above as a stub). Land one page up from the mega's bottom (= one page up from the tail),
+        // then subsequent PgUp pages up within it. The symmetric down-exit is handled by normalize.
+        if !down && self.pane_view.scroll_line > 0 && self.is_mega_line(self.pane_view.scroll_line - 1) {
+            let cols = self.measure_wrap_cols(w).max(1);
+            let mega = self.pane_view.scroll_line - 1;
+            let mega_start = self.editor.doc(self.editor.active_index()).line_byte_range(mega).0;
+            let mega_len = self.line_byte_len(mega);
+            let total_rows = mega_len.div_ceil(cols).max(1);
+            let new_row = total_rows.saturating_sub(page as usize);
+            self.pane_view.scroll_line = mega;
+            self.pane_view.scroll_vertical = new_row as f32 * lh_px;
+            let target = (mega_start + new_row * cols).min(mega_start + mega_len);
+            self.editor.host_mut().move_active_to(target, extend);
+            self.goal_x = None;
+            self.pane_view.follow = false;
+            return;
+        }
+
+        // On a virtualized mega-line, page by whole GRID ROWS — move the view and the caret `page`
+        // rows up/down within the char-wrap grid, no cosmic scroll (which would collapse the position).
+        if self.is_mega_line(self.pane_view.scroll_line) {
+            let cols = self.measure_wrap_cols(w).max(1);
+            let sl = self.pane_view.scroll_line;
+            let line_start = self.editor.doc(self.editor.active_index()).line_byte_range(sl).0;
+            let line_len = self.line_byte_len(sl);
+            let caret = self.editor.doc(self.editor.active_index()).cursor();
+            let col_bytes = caret.saturating_sub(line_start).min(line_len);
+            let delta = page as isize * if down { 1 } else { -1 };
+            let new_row = ((col_bytes / cols) as isize + delta).max(0) as usize;
+            let target = (line_start + (new_row * cols + col_bytes % cols)).min(line_start + line_len);
+            self.pane_view.scroll_vertical += delta as f32 * lh_px;
+            self.normalize_mega_scroll(w);
+            self.editor.host_mut().move_active_to(target, extend);
+            self.goal_x = None;
+            self.pane_view.follow = false;
+            return;
+        }
 
         let (mut buffer, win) = self.windowed_buffer(w, h);
         let doc_cursor = self.editor.doc(self.editor.active_index()).cursor();
@@ -12102,7 +12681,8 @@ impl GuiApp {
             let line_count = self.editor.document().line_count();
             let (wrap, lh, rs, fg) =
                 (self.wrap_ratio, self.line_height, self.render_scale, self.editor.ui_fg_color());
-            draw_vscrollbar(ui, 0, track, line_count, wrap, lh, rs, fg, &mut self.pane_view);
+            let vmega = self.vmega_for_scrollbar(); // #3: exact mega-line rows when scrolled into one
+            draw_vscrollbar(ui, 0, track, line_count, wrap, lh, rs, fg, vmega, &mut self.pane_view);
             // `WRAP off`: horizontal scrollbar along the reserved bottom strip, spanning the text width.
             if !self.editor.wrap() {
                 let htrack = egui::Rect::from_min_size(
@@ -12128,10 +12708,13 @@ impl GuiApp {
                 // non-focused pane's scrollbar scrolls it WITHOUT focusing it (next frame's render reads
                 // the updated view back).
                 if pid == focused_pane {
-                    draw_vscrollbar(ui, i as u32, track, line_count, wrap, lh, rs, fg, &mut self.pane_view);
+                    let vmega = self.vmega_for_scrollbar(); // #3
+                    draw_vscrollbar(ui, i as u32, track, line_count, wrap, lh, rs, fg, vmega, &mut self.pane_view);
                 } else {
+                    // Split non-focused panes use the logical-line estimate (mega scrollbar precision in a
+                    // background split is an acceptable v1 gap).
                     let mut v = self.pane_views.get(&pid).cloned().unwrap_or_default();
-                    draw_vscrollbar(ui, i as u32, track, line_count, wrap, lh, rs, fg, &mut v);
+                    draw_vscrollbar(ui, i as u32, track, line_count, wrap, lh, rs, fg, None, &mut v);
                     self.pane_views.insert(pid, v);
                 }
             }
