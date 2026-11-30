@@ -2977,6 +2977,10 @@ pub struct AppHost {
     /// The in-flight streaming `GREP` search, if any (drained by `poll_grep`). At most one at a time —
     /// a new `GREP` cancels the previous.
     grep_job: Option<GrepJob>,
+    /// Match count of the most recently COMPLETED `GREP`, read back as `$GREPCOUNT`. 0 before any GREP
+    /// (and when the last one found nothing). For a capped search it is the capped count (what the tab
+    /// holds). Set in `poll_grep` on completion.
+    last_grep_count: usize,
     /// `GREPBEFORE` / `GREPAFTER` — leading / trailing context lines shown around each `GREP` match
     /// (0 = none). `GREPBLANK` — insert a blank line between result groups. `$GREP*`; SaveCfg.
     grep_before: usize,
@@ -3642,6 +3646,7 @@ impl AppHost {
             error_cursor: None,
             last_job_id: 0,
             grep_job: None,
+            last_grep_count: 0,
             grep_before: 0,
             grep_after: 0,
             grep_blank: false,
@@ -6951,6 +6956,7 @@ impl AppHost {
         match finished {
             Some(res) => {
                 // Done — the job is dropped (not re-stored).
+                self.last_grep_count = n; // the final match count, read back as `$GREPCOUNT`
                 let msg = match res {
                     Ok((files, capped)) => {
                         if let Some(d) = self.docs.iter_mut().find(|d| d.id() == doc_id) {
@@ -16230,6 +16236,7 @@ impl Host for AppHost {
             "WS" => Some(Value::Int(if self.visible_whitespace { 1 } else { 0 })),
             "LNS" => Some(Value::Int(if self.line_numbers { 1 } else { 0 })),
             "GC" => Some(Value::Int(if self.gui_cmline { 1 } else { 0 })),
+            "GREPCOUNT" => Some(Value::Int(self.last_grep_count as i64)),
             "SW" => Some(Value::Int(if self.shell_output_visible { 1 } else { 0 })),
             // Full text of the most-recently-closed scratchpad window (empty until one closes).
             "SCRATCHTEXT" => Some(Value::str(self.scratch_text.clone())),
