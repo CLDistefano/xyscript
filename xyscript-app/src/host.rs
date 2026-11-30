@@ -11266,6 +11266,11 @@ impl AppHost {
             self.write_doc_bytes(&path, &bytes)?;
             self.sync_color_sidecar(&self.docs[i], &path, &bytes);
             self.docs[i].mark_saved();
+            // Re-baseline the AUTOREOPEN mtime for the file we just wrote, exactly as a manual SAVE does.
+            // Otherwise the next `poll_external_changes` sees the newer mtime on a now-UNMODIFIED buffer,
+            // mistakes our own autosave for an external change, and reloads the file from disk — which
+            // drops the live selection (the reported "autosave cancels my selection").
+            self.refresh_disk_mtime(i);
             saved += 1;
         }
         Ok((saved, skipped))
