@@ -6866,6 +6866,10 @@ impl AppHost {
         let idx = self.shell_output_doc_index();
         self.append_shell_output_text(header);
         if self.shell_output_visible {
+            // Remember where we came from so closing the Console returns there (see `OpenConsole`).
+            if self.active != idx {
+                self.focus_prev = self.docs.get(self.active).map(|d| d.id());
+            }
             self.active = idx;
             self.set_focus(Target::Document);
         }
@@ -10180,7 +10184,11 @@ impl AppHost {
         }
         // `CLOSEBACK on`: land on the LAST-VISITED tab (resolved by stable id, so it survives the index
         // shift) rather than the left neighbor — e.g. return to the DIR listing a file was opened from.
-        let back_target = self.close_back.then_some(self.focus_prev).flatten();
+        // The `*Console*` tab is a transient overlay you `SH` into, so it ALWAYS closes back to the tab
+        // it was opened from (regardless of `CLOSEBACK`): its index is pinned at creation time, so the
+        // left-neighbor fallback would land on an arbitrary tab. Both resolve `focus_prev` by stable id.
+        let closing_console = self.docs[self.active].label() == Some(SHELL_OUTPUT_NAME);
+        let back_target = (self.close_back || closing_console).then_some(self.focus_prev).flatten();
         self.docs.remove(self.active);
         // Removing shifts every index after `active`, so the stored alternate would point at the
         // wrong (or a gone) tab — drop it. `BUFALT` falls back to `BUFPREV` until the next switch.
@@ -13011,6 +13019,15 @@ impl Host for AppHost {
                     self.docs[idx].set_caret(end, None);
                     self.console_dirty = true;
                     self.console_reveal_tail = true; // force the view to the prompt (bypass scroll-lock)
+                    // Record the tab we're leaving so closing the Console (`AB`) returns here. The
+                    // Console is a transient overlay you `SH` into from some document; `AB` should
+                    // pop back to THAT document, not the Console tab's left neighbor (its index is
+                    // pinned at creation time, so the neighbor is an arbitrary tab — the source of
+                    // the "sometimes returns to the wrong file" surprise). Skip when we're already
+                    // on the Console, so a re-`SH` doesn't record the Console onto itself.
+                    if self.active != idx {
+                        self.focus_prev = self.docs.get(self.active).map(|d| d.id());
+                    }
                     self.active = idx;
                     self.set_focus(Target::Document);
                     return Ok(Value::str("console"));
@@ -18114,6 +18131,36 @@ mod tests {
         assert_eq!(h.docs.len(), 1); // buffer closed
         assert_eq!(h.docs[h.active].id(), orig); // back to the original, full-window
         assert_eq!(h.panes().focused_doc(), orig);
+    }
+
+    #[test]
+    fn closing_the_console_returns_to_the_tab_it_was_opened_from() {
+        use super::{AppHost, Document, EditorOp, SHELL_OUTPUT_NAME};
+        use xyscript_xpl::Host;
+        let mut h = AppHost::new();
+        // Lay out tabs as [*Console*, A, B] — the Console was created EARLY this session, so it
+        // sits to the LEFT of the files (its left neighbor is nothing/the console itself). This is
+        // the case that used to misfire: `AB` landed on the Console's left neighbor, not File B.
+        h.docs.clear();
+        let mut console = Document::new();
+        console.set_label(SHELL_OUTPUT_NAME.to_string());
+        h.docs.push(console); // 0 = *Console*
+        h.docs.push(Document::new()); // 1 = File A
+        h.docs.push(Document::new()); // 2 = File B
+        let a_id = h.docs[1].id();
+        let b_id = h.docs[2].id();
+        h.active = 2; // viewing File B
+        h.sync_panes();
+
+        // `SH` focuses the Console (which sits at index 0, left of the files).
+        h.editor_op(EditorOp::OpenConsole { show: true }).unwrap();
+        assert_eq!(h.docs[h.active].label(), Some(SHELL_OUTPUT_NAME));
+
+        // `AB` closes the Console and must return to File B — the tab we `SH`'d from — not the
+        // Console's left neighbor (which would be File A, or the console itself).
+        h.editor_op(EditorOp::CloseBuffer).unwrap();
+        assert_eq!(h.docs[h.active].id(), b_id, "AB should return to File B, not File A");
+        assert_ne!(h.docs[h.active].id(), a_id);
     }
 
     #[test]
