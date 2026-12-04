@@ -257,9 +257,16 @@ TABLE=SHIFT
 16=Q
 ```
 
-Comments are *whole-line only* — a line whose first non-space character is `;`.
-There are no inline comments, because a `;` after the `=` is part of the
-assignment (it chains commands, as you'll see below).
+A `;` comment is *whole-line only* — a line whose first non-space character is
+`;`. A `;` can't trail a comment on the same line, because after the `=` a `;`
+is part of the assignment (it chains commands, as you'll see below).
+
+The right-hand side is XPL, though, so XPL's inline `#` comment works there: an
+unquoted `#` that is preceded by a space (or starts the value) and followed by a
+space, tab, end-of-line, or another `#` runs as a comment to the end of the line
+(e.g. `14=BD  # backspace-delete`). Inside a quoted string `#` is literal, `\#`
+is a literal `#` anywhere, and the pass-through verbs `X`/`XY`/`XV` take the rest
+of the line verbatim (so a `#` after one of them is not a comment).
 
 == Writing key assignments
 

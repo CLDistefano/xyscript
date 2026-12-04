@@ -2863,9 +2863,20 @@ TABLE=
 TABLE=SHIFT
 16=Q")
 
-Keys are the classic scan codes 1–104. Comments are *whole-line only* — a line whose first non-blank
-character is a #raw(";"). There are no inline comments, because a #raw(";") after the #raw("=") is part
-of the assignment: it chains commands, as below.
+Keys are the classic scan codes 1–104. A #raw(";") comment is *whole-line only* — a line whose first
+non-blank character is a #raw(";"). A #raw(";") can't trail a comment on the same line, because after
+the #raw("=") it is part of the assignment: it chains commands, as below.
+
+The right-hand side is XPL, though, so XPL's own inline comment works there: an unquoted #raw("#") that
+has a space (or the start of the value) before it and a space, tab, end-of-line, or another #raw("#")
+after it starts a comment that runs to the end of the line. Write a space, a #raw("#"), a space, then
+your note:
+
+#ex("14=BD  # backspace-delete")
+
+A #raw("#") inside a quoted string is literal (and #raw("\\#") is a literal #raw("#") anywhere), and
+the shell pass-through verbs #raw("X")/#raw("XY")/#raw("XV") swallow the rest of the line verbatim, so
+a #raw("#") after one of them is not a comment.
 
 Because each #raw(";")-separated part of a chain is parsed as a command, a literal *character* you
 want to type after a command must be *quoted*. The lone-character shortcut — where a bare character
