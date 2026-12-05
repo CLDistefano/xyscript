@@ -3160,6 +3160,14 @@ struct GuiApp {
     /// output auto-scrolls to the tail only when this is true, so scrolling UP to read back pauses the
     /// follow (and scrolling back to the bottom resumes it) — standard terminal behavior.
     console_at_bottom: bool,
+    /// The Console's two auto-scroll signals, drained from the host ONCE per frame (before the pane
+    /// loop) and then READ — not consumed — inside `raster`. `raster` runs once per pane in a split, so
+    /// draining there let a non-Console pane swallow the flag before the Console pane rendered (the
+    /// "output doesn't scroll in a split pane" bug). `.0` = new output arrived (follow the tail if
+    /// scroll-locked at the bottom); `.1` = a fresh prompt was written (snap to the tail, bypassing
+    /// scroll-lock). Each pane's `raster` applies them only when IT is the Console (`console_is_active`
+    /// reflects the pane being rendered, via `set_active_raw`).
+    frame_console_signals: (bool, bool),
     /// The spelling correction choices for the word under the last right-click (drives the spell
     /// context menu), or `None` if the menu isn't open. Rendered as a manual popup (egui's
     /// `context_menu` auto-open was unreliable on the drag-sensed canvas).
@@ -3553,6 +3561,7 @@ impl GuiApp {
             lint_focus_doc: None,
             center_caret: false,
             console_at_bottom: true, // follow the tail until the user scrolls up
+            frame_console_signals: (false, false), // drained per-frame before the pane loop
             spell_menu: None,
             spell_menu_pos: None,
             spell_menu_frames: 0,
@@ -5468,13 +5477,15 @@ impl GuiApp {
         // Auto-scroll the Console to the tail when new output or a fresh prompt just arrived. A
         // foreground command's output appends BELOW the (consumed) prompt, so without this it streams
         // off the bottom of the window; re-arming `follow` each dirty frame keeps the tail — and the
-        // next prompt — in view. Drain the flag regardless so it can't go stale; only follow when the
-        // Console is the active tab (its caret sits at the tail, so `follow` reveals it).
-        let console_dirty = self.editor.take_console_dirty();
-        // An explicit `SH`/`SHELL` open forces the view to the prompt even if the user had scrolled up
-        // to read old output (e.g. a long `X/BG` log) — scroll-lock is for passive streaming, not for a
-        // deliberate "take me to the prompt." Drain the flag unconditionally so it can't go stale.
-        let console_reveal_tail = self.editor.take_console_reveal_tail();
+        // next prompt — in view. The two signals are drained from the host ONCE per frame (into
+        // `frame_console_signals`, just before the render call) and only READ here — draining inside
+        // `raster` let a non-Console pane in a split swallow the flag before the Console pane rendered.
+        // Apply them only when THIS pane is the Console (`console_is_active` tracks the pane being
+        // rendered, set via `set_active_raw`); its caret sits at the tail, so `follow` reveals it.
+        let (console_dirty, console_reveal_tail) = self.frame_console_signals;
+        // `console_reveal_tail`: a fresh prompt (command finished, or an explicit `SH`/`SHELL` open)
+        // forces the view to the tail even if the user had scrolled up to read old output — scroll-lock
+        // is for passive mid-stream reading, not for the command-finish boundary.
         if console_reveal_tail && self.editor.console_is_active() {
             self.console_at_bottom = true;
             self.pane_view.follow = true;
@@ -12345,6 +12356,10 @@ impl GuiApp {
         if self.find_dialog.is_some() {
             self.refresh_find_highlights();
         }
+        // Drain the Console's auto-scroll signals ONCE here, before the (possibly multi-pane) render.
+        // `raster` only reads them — see `frame_console_signals` — so that in a split the Console pane
+        // sees the flag instead of a sibling pane consuming it first.
+        self.frame_console_signals = (self.editor.take_console_dirty(), self.editor.take_console_reveal_tail());
         let img = if !multi && self.editor.hex_view() {
             self.render_hex_canvas(w, h)
         } else if multi {
