@@ -87,6 +87,10 @@ LNFGCOLOR 91 90 80
 # Line-number gutter background colour -- R G B, 0-255
 LNBGCOLOR 168 162 118
 
+# XLINK foreground/background colors
+XLFGCOLOR FreeSpeechGreen
+XLBGCOLOR $BGCOLOR
+
 # Syntax-highlighting palette — derived from this theme's colours (token kind -> R G B)
 HLCOLOR heading 53 46 158
 HLCOLOR emphasis 126 88 88

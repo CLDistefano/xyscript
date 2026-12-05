@@ -90,6 +90,10 @@ LNBGCOLOR 172 187 193
 # EMPH emphasis background colour — R G B, 0-255
 EMPHBGCOLOR 90 95 90
 
+# XLINK foreground/background colors
+XLFGCOLOR FreeSpeechGreen
+XLBGCOLOR $BGCOLOR
+
 # Syntax-highlighting palette — derived from this theme's colours (token kind -> R G B)
 HLCOLOR heading 46 121 158
 HLCOLOR emphasis 88 88 126

@@ -1,7 +1,7 @@
 # XyScript color theme -- black-forest.xpl
 
 # Editor text (foreground) color — R G B, 0-255
-FGCOLOR 150 152 150
+FGCOLOR 138 138 145
 
 # Editor background color — R G B, 0-255
 BGCOLOR 7 5 7
@@ -28,7 +28,7 @@ CMCRCOLOR 125 125 135
 SEPCOLOR 40 40 40
 
 # Selection background color — R G B, 0-255
-SELBGCOLOR 0 26 15
+SELBGCOLOR 0 33 15
 
 # Selected-text color — R G B, 0-255
 SELFGCOLOR 235 235 220
@@ -92,6 +92,10 @@ SCRATCHFGCOLOR 133 133 207
 
 # Scratchpad window background color -- R G B, 0-255
 SCRATCHBGCOLOR $UIBGCOLOR
+
+# XLINK foreground/background colors
+XLFGCOLOR FreeSpeechGreen
+XLBGCOLOR $BGCOLOR
 
 # Syntax-highlighting palette — derived from this theme's colours (token kind -> R G B)
 HLCOLOR heading 121 121 216
