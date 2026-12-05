@@ -6480,7 +6480,19 @@ impl AppHost {
         self.console_prompt_len = prompt.len();
         self.console_showing = true;
         self.console_hist_pos = None; // a fresh prompt starts at the (empty) newest input
+        // Land the caret at the fresh prompt (the tail) — it's where the next command gets typed, and
+        // the scroll-to-tail below follows the CARET, so this is what makes it reach the true bottom
+        // even if the user navigated UP with the keyboard (which strands the caret in the scrollback,
+        // so `append_console` stops riding the tail). Mirrors the `SH`-open path.
+        let tail = self.docs[idx].buffer().len();
+        self.docs[idx].set_caret(tail, None);
+        self.console_input_at = tail; // input begins right after the prompt
         self.console_dirty = true; // reveal the fresh prompt
+        // A fresh prompt means a command just finished (or the Console is newly ready for input), so
+        // snap the view to the tail even if the user had scrolled up mid-stream — the prompt should
+        // always land in view, terminal-style. Live streaming output still honours scroll-lock
+        // (`console_dirty` + `console_at_bottom`); only this command-finish boundary bypasses it.
+        self.console_reveal_tail = true;
     }
 
     /// `CLS` / `CLEAR` — empty the Console scrollback and start fresh. A fresh prompt is written unless
@@ -6872,6 +6884,19 @@ impl AppHost {
             }
             self.active = idx;
             self.set_focus(Target::Document);
+            // Launching a job is the `X/BG` equivalent of typing at the REPL prompt: snap the Console
+            // to the tail (bypassing scroll-lock) so its output then streams into view as it arrives,
+            // leaving the caret at the bottom when the job finishes. Make sure an idle prompt sits at
+            // the tail so the streamed output splices in ABOVE it — the prompt stays pinned at the
+            // bottom, visible during the run and ready for the next command (otherwise the snap would
+            // reveal a prompt-less tail). Skip when a prompt is already up, or a foreground REPL
+            // command is mid-run (it writes its own prompt on completion). `console_write_prompt`
+            // parks the caret at the tail and arms the snap itself.
+            if !self.console_showing && !self.console_command_running() {
+                self.console_write_prompt();
+            } else {
+                self.console_reveal_tail = true;
+            }
         }
     }
 
@@ -7063,6 +7088,9 @@ impl AppHost {
                 match job.sink {
                     JobSink::ShellTab => {
                         self.append_shell_output_text(&format!("(exit {code})\n\n"));
+                        // Snap to the tail on finish (like the REPL's fresh prompt), so the exit line
+                        // lands in view even if the user scrolled up to read the log mid-stream.
+                        self.console_reveal_tail = true;
                     }
                     JobSink::Compile { doc } => {
                         // Mark completion in the results tab as a (non-navigable) separator line.
@@ -18161,6 +18189,69 @@ mod tests {
         h.editor_op(EditorOp::CloseBuffer).unwrap();
         assert_eq!(h.docs[h.active].id(), b_id, "AB should return to File B, not File A");
         assert_ne!(h.docs[h.active].id(), a_id);
+    }
+
+    #[test]
+    fn a_fresh_console_prompt_snaps_the_view_to_the_tail() {
+        use super::{AppHost, SHELL_OUTPUT_NAME};
+        let mut h = AppHost::new();
+        h.console_write_prompt(); // create + prime the Console
+        let _ = h.take_console_reveal_tail();
+        let idx = h.docs.iter().position(|d| d.label() == Some(SHELL_OUTPUT_NAME)).unwrap();
+
+        // Streaming output while scroll-locked must NOT force the tail — that's the mid-stream
+        // scroll-up case. `console_emit` sets `console_dirty` only; it never arms `reveal_tail`.
+        h.console_emit_test("some streaming output\n");
+        assert!(
+            !h.take_console_reveal_tail(),
+            "live output must honour scroll-lock, not force the tail"
+        );
+
+        // Simulate the user navigating UP with the keyboard: the caret leaves the tail and strands
+        // in the scrollback (this is the case mouse-wheel scroll does NOT hit, hence "unpredictable").
+        h.docs[idx].set_caret(0, None);
+        assert_ne!(h.docs[idx].buffer().cursor(), h.docs[idx].buffer().len());
+
+        // A fresh prompt (command finished / ready for input) MUST (a) bring the caret back to the
+        // tail and (b) force the view there, bypassing scroll-lock — "BF on command finish".
+        h.console_write_prompt();
+        assert_eq!(
+            h.docs[idx].buffer().cursor(),
+            h.docs[idx].buffer().len(),
+            "a fresh prompt must land the caret at the tail, not leave it stranded up in scrollback"
+        );
+        assert!(
+            h.take_console_reveal_tail(),
+            "a fresh prompt should snap the Console view to the tail"
+        );
+        // Drained — it doesn't go stale and re-fire on a later frame.
+        assert!(!h.take_console_reveal_tail());
+    }
+
+    #[test]
+    fn launching_a_background_job_snaps_the_visible_console_to_the_tail() {
+        use super::AppHost;
+        let mut h = AppHost::new();
+        // `X/BG` streams into the *Shell Output*/Console buffer via `start_shell_output_log`. When the
+        // Console is on screen (`SW` on / shown in a split), launching a job should snap it to the tail
+        // — the cmline equivalent of typing at the REPL prompt — so the output streams into view.
+        h.shell_output_visible = true;
+        h.start_shell_output_log("$ dir  (job 1)\n");
+        assert!(
+            h.take_console_reveal_tail(),
+            "launching a job with the Console visible should snap it to the tail"
+        );
+        // An idle prompt is now pinned at the tail, so streamed output splices in above it and the
+        // prompt stays visible (the snap would otherwise reveal a prompt-less bottom).
+        assert!(h.console_showing, "launching a job should leave a prompt at the Console tail");
+        // With the Console hidden (`SW` off) there's nothing on screen to snap — don't force it.
+        h.shell_output_visible = false;
+        let _ = h.take_console_reveal_tail();
+        h.start_shell_output_log("$ dir  (job 2)\n");
+        assert!(
+            !h.take_console_reveal_tail(),
+            "a hidden Console shouldn't arm the snap"
+        );
     }
 
     #[test]
