@@ -8,6 +8,28 @@ Each `## v…` section below is the text that tab displays. When a release is cu
 `packaging/gen-news.py <version>` scaffolds a fresh section from the merged pull
 requests since the last tag; trim it to the user-facing highlights before tagging.
 
+## v0.1.18
+
+*2026-12-05*
+
+- **Huge single-line files no longer freeze the editor.** Files made of a few
+  enormous lines — a multi-megabyte minified script, or an HTML blob on one line —
+  used to hang or crash XyScript. The editor now shapes and lays out only the part
+  of such a line that is actually on screen, in both wrap modes: with `WRAP` off it
+  renders a sliding horizontal window along the line, and with `WRAP` on it wraps
+  the line and virtualizes it vertically. Caret motion, clicking, `JMP`, end-of-line,
+  Page Up / Page Down, and the scrollbar all behave normally inside these lines.
+  Ordinary files are unaffected.
+- **`$GREPCOUNT`.** A new read-only variable holding the number of matches found by
+  the most recently completed `GREP`.
+- **Autosave no longer cancels your selection.** A background autosave (and the
+  `AUTOREOPEN` disk-change check that rides along with it) used to clear the current
+  selection; it now leaves the selection intact.
+- **Closing the Console returns you where you came from.** Opening the `*Console*`
+  tab with `SH` and closing it with `AB` now returns focus to the tab you opened it
+  from, rather than whichever tab happened to sit to its left. Turning on
+  `CLOSEBACK` extends the same return-to-origin behavior to every tab.
+
 ## v0.1.17
 
 *2026-11-27*

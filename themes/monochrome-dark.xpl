@@ -93,6 +93,10 @@ SCRATCHFGCOLOR 165 165 165
 # Scratchpad window background color -- R G B, 0-255
 SCRATCHBGCOLOR 0 0 0
 
+# XLINK foreground/background colors
+XLFGCOLOR FreeSpeechGreen
+XLBGCOLOR $BGCOLOR
+
 # Syntax-highlighting palette — derived from this theme's colours (token kind -> R G B)
 HLCOLOR heading 121 121 216
 HLCOLOR emphasis 141 141 176

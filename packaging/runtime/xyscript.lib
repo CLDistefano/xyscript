@@ -819,6 +819,7 @@ SUB charse
 	# DOC: `unicode-latin-cyrillic-table.txt` must be present in ./examples
 	local count charlist fnm lin results srch
 	set srch = $*
+	set srch = replace($srch, "umlaut", "diaeresis")
 	set fnm = $XSDIR.$DC."examples".$DC."unicode-latin-cyrillic-table.txt"
 	if not exists($fnm); pr $fnm does not exist.; return; ei
 	set charlist = readfile($fnm)
@@ -998,7 +999,9 @@ SUB url
 ENDSUB
 
 SUB xysweb
-	# DOC: Open the XyScript web page
+	# DOC: Open the XyScript web page/NEWS.md/GitHub repo
+	# DOC: Usage: XYSWEB [NEWS|REPO]
+	# DOC: Bare: Opens the XyScript web page (https://ammaze.net/xyscript)
 	local url
 	switch $(lower($1))
 		case news
@@ -1273,6 +1276,7 @@ SUB cal
 	# DOC: Display a calendar for current or specified month/year
 	# DOC: Usage: CAL m/[yy]yy
 	# DOC: User variable: $CountryCode ("ca" or "us") for holidays
+	# CLD rev. 2026-11-28
 	local bfile calout ccode d last mn months n nn template tmp urcolor urfgcolor urbgcolor urmarg urlsp weekdays wkd yr
 	quiet
 	if $1
@@ -1301,6 +1305,7 @@ SUB cal
 	set months = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 	set template = $NL."        mmm yyyy           ".$NL."Sun Mon Tue Wed Thu Fri Sat  ".$NL." .   .   .   .   .   .   .   ".$NL." .   .   .   .   .   .   .   ".$NL." .   .   .   .   .   .   .   ".$NL." .   .   .   .   .   .   .   ".$NL." .   .   .   .   .   .   .   ".$NL." .   .   .   .   .   .   .   ".$NL
 	if exists($bfile) ernv $bfile
+	ne/v
 	:a
 	bedit $bfile
 	wrl; put $template
@@ -1329,7 +1334,7 @@ SUB cal
 	crcolor $BGCOLOR
 	ofl 6
 	lsp 125
-	ne/v; put $calout
+	put $calout
 	if $ccode
 		call getHolidays-$ccode $yr $mn
 		set urfgcolor = $EMPHFGCOLOR
@@ -1355,6 +1360,7 @@ SUB cal
 			if $urcfa autocfg $urcfa
 			crcolor $urcolor; ofl $urmarg; lsp $urlsp; ab
 			if exists($bfile) ernv $bfile
+			fs
 			return
 		case 71, 92        # Home
 			set mn = $mon
@@ -1378,7 +1384,7 @@ SUB cal
 		default
 			nop
 	endswitch
-	ab
+	dfa; dn
 	goto :a
 ENDSUB
 
