@@ -809,6 +809,17 @@ impl Editor {
         for (var, output) in self.host.take_pending_returns() {
             self.interp.set_var(&var, Value::str(output));
         }
+        // Run each finished job's `/DONE:[…]` completion hook as a fresh top-level dispatch — the
+        // editor is live (no parked script owns the VM), so this keeps it responsive, unlike a
+        // `WAIT`. Set `$XO`/`$RC` to THIS job's result first so the hook sees its own output. Skip
+        // (leaving the hooks queued in the host) while a script is parked on WAIT/INPUT/etc. —
+        // `dispatch` would ignore a command then, dropping the hook; a later free frame runs it.
+        if !self.interp.is_suspended() {
+            for (cmd, output, code) in self.host.take_pending_done() {
+                self.host.set_last_shell_result(code, output);
+                self.dispatch(&cmd);
+            }
+        }
         notices
     }
     /// Drain the streaming `GREP` worker (append hits to the results tab). Returns `(changed, status)`:
@@ -11400,6 +11411,24 @@ msg.bookmark.nav_moved = kirjanmerkki {index}/{total} — siirretty
         assert_eq!(e.job_count(), 0, "background job did not finish in time");
         e.run_command("PR $out");
         assert!(e.output().last().unwrap().contains("piped"), "out = {:?}", e.output());
+    }
+
+    #[test]
+    fn background_job_done_hook_runs_on_completion_with_the_jobs_output() {
+        let mut e = Editor::new(typing_keymap());
+        e.run_command("TRUST 1");
+        // `/DONE:[…]` — when the job finishes, run this XPL. It stashes the job's output ($XO) into
+        // `after`, proving the hook ran AND saw ITS OWN result — with no WAIT parking the editor.
+        e.run_command("X/BG [echo hooked] /DONE:[SET after = $XO]");
+        let mut waited = 0;
+        while e.job_count() > 0 && waited < 400 {
+            let _ = e.poll_jobs(); // drains the job AND dispatches the completion hook
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            waited += 1;
+        }
+        assert_eq!(e.job_count(), 0, "background job did not finish in time");
+        e.run_command("PR $after");
+        assert!(e.output().last().unwrap().contains("hooked"), "after = {:?}", e.output());
     }
 
     #[test]

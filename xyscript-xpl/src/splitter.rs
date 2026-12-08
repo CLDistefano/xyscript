@@ -258,35 +258,35 @@ fn exempt_split(rest: &str) -> Option<ExemptSplit> {
 
     // Bracketed form: scan to the matching `]` (balanced; `\[`/`\]` escape a literal bracket).
     let open = j;
-    let mut depth = 0usize;
-    let mut k = j;
-    let mut close = None;
-    while k < n {
-        match b[k] {
-            b'\\' if k + 1 < n && matches!(b[k + 1], b'[' | b']') => {
-                k += 2;
-                continue;
-            }
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(k);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        k += 1;
-    }
-    let Some(close) = close else {
+    let Some(close) = scan_bracket_close(b, open) else {
         return Some(ExemptSplit::All); // unterminated `[` — swallow the rest
     };
 
-    // After `]`: whitespace then `;` resumes chaining; EOL ends; anything else is trailing
-    // content we don't understand, so swallow the whole line rather than drop it.
+    // After the command's `]`: for a shell verb (`X`/`XY`/`XV`), an optional `/DONE:[…]` completion
+    // clause extends the command — its `[…]` body is XPL run when the `X/BG` job FINISHES. Keep BOTH
+    // brackets verbatim so the verb handler re-parses the shell command and the (raw, un-substituted)
+    // completion command; `;`-chaining then resumes after the DONE clause's `]`. Code verbs
+    // (`RUNCODE`) don't take a DONE clause.
     let mut p = close + 1;
     skip_ws(b, &mut p);
+    if !keep_brackets {
+        if let Some((_done_open, done_close)) = scan_done_clause(b, p) {
+            let chunk = format!("{} {}", token, &rest[open..=done_close]);
+            let mut q = done_close + 1;
+            skip_ws(b, &mut q);
+            let resume = if q >= n {
+                None
+            } else if b[q] == b';' {
+                Some(q + 1)
+            } else {
+                return Some(ExemptSplit::All); // trailing junk after the DONE clause
+            };
+            return Some(ExemptSplit::Upto { chunk, resume });
+        }
+    }
+
+    // After `]`: whitespace then `;` resumes chaining; EOL ends; anything else is trailing
+    // content we don't understand, so swallow the whole line rather than drop it.
     let resume = if p >= n {
         None
     } else if b[p] == b';' {
@@ -305,6 +305,91 @@ fn exempt_split(rest: &str) -> Option<ExemptSplit> {
         if inner.is_empty() { token.to_string() } else { format!("{token} {inner}") }
     };
     Some(ExemptSplit::Upto { chunk, resume })
+}
+
+/// From an opening `[` at `b[open]`, return the byte index of the matching `]` (balanced;
+/// `\[`/`\]` escape a literal bracket, and nested `[...]` must balance). `None` if unterminated.
+fn scan_bracket_close(b: &[u8], open: usize) -> Option<usize> {
+    let n = b.len();
+    let mut depth = 0usize;
+    let mut k = open;
+    while k < n {
+        match b[k] {
+            b'\\' if k + 1 < n && matches!(b[k + 1], b'[' | b']') => {
+                k += 2;
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// If `b[p..]` begins with a `/DONE[:]` completion clause whose argument is a `[...]` block, return
+/// the `(open, close)` byte indices of that block's brackets. Accepts `/DONE [..]`, `/DONE:[..]`,
+/// `-done[..]` — the keyword is case-insensitive and the `:` / surrounding whitespace are optional.
+/// `None` when `b[p..]` isn't a DONE clause (so the caller falls back to ordinary handling).
+fn scan_done_clause(b: &[u8], mut p: usize) -> Option<(usize, usize)> {
+    let n = b.len();
+    if p >= n || !matches!(b[p], b'/' | b'-') {
+        return None;
+    }
+    p += 1;
+    if p + 4 > n || !b[p..p + 4].eq_ignore_ascii_case(b"DONE") {
+        return None;
+    }
+    p += 4;
+    if p < n && b[p] == b':' {
+        p += 1;
+    }
+    skip_ws(b, &mut p);
+    if p >= n || b[p] != b'[' {
+        return None;
+    }
+    let open = p;
+    let close = scan_bracket_close(b, open)?;
+    Some((open, close))
+}
+
+/// Parse a shell exempt verb's argument tail (`X`/`XY`/`XV`, after the verb token) in the
+/// completion-hook form `[shell command] /DONE:[completion XPL]`. Returns `Some((shell, Some(done)))`
+/// for the DONE form, `Some((shell, None))` for a plain `[shell command]`, or `None` when `tail`
+/// isn't a clean bracketed form — in which case the caller treats the tail verbatim (preserving the
+/// historical whole-line-swallow behavior for unterminated `[` or trailing junk). Both inners are
+/// returned with `\[`/`\]` unescaped; `done` is intentionally left otherwise RAW so its `$XO`/`$RC`
+/// expand when it RUNS, not when the launching command is parsed.
+pub(crate) fn parse_exempt_done_tail(tail: &str) -> Option<(String, Option<String>)> {
+    let s = tail.trim_start();
+    let b = s.as_bytes();
+    let n = b.len();
+    if b.first() != Some(&b'[') {
+        return None;
+    }
+    let shell_close = scan_bracket_close(b, 0)?;
+    let shell = unescape_brackets(&s[1..shell_close]);
+    let mut p = shell_close + 1;
+    skip_ws(b, &mut p);
+    if p >= n {
+        return Some((shell, None)); // plain `[cmd]`
+    }
+    let (done_open, done_close) = scan_done_clause(b, p)?;
+    // Nothing but whitespace may follow the DONE clause — the splitter resumes `;`-chaining after
+    // its `]`, so a clean chunk ends here. Anything else means this wasn't the DONE form.
+    let mut q = done_close + 1;
+    skip_ws(b, &mut q);
+    if q != n {
+        return None;
+    }
+    let done = unescape_brackets(&s[done_open + 1..done_close]);
+    Some((shell, Some(done)))
 }
 
 /// Unescape only the bracket-delimiter escapes (`\[`, `\]`) inside an exempt verb's
@@ -639,6 +724,63 @@ mod tests {
     fn exempt_trailing_junk_after_bracket_swallows_the_rest() {
         // Content after `]` that isn't `;`/EOL → swallow the whole line (nothing dropped).
         assert_eq!(split("X [foo] bar; baz"), vec!["X [foo] bar; baz"]);
+    }
+
+    // ---- /DONE:[…] completion hook (shell verbs) ----
+
+    #[test]
+    fn exempt_done_clause_is_kept_whole_and_chaining_resumes_after_it() {
+        // The DONE clause extends the command: BOTH brackets are kept (the handler re-parses them),
+        // and `;`-chaining resumes only after the DONE clause's `]`.
+        assert_eq!(
+            split("X/BG [dir] /DONE:[txt $XO]; PR next"),
+            vec!["X/BG [dir] /DONE:[txt $XO]", "PR next"]
+        );
+    }
+
+    #[test]
+    fn exempt_done_clause_protects_inner_semicolons_in_both_brackets() {
+        // A `;` inside either the shell command or the DONE body is not a separator.
+        assert_eq!(
+            split("X/BG [a; b] /DONE [pr 1; pr 2]; PR after"),
+            vec!["X/BG [a; b] /DONE [pr 1; pr 2]", "PR after"]
+        );
+    }
+
+    #[test]
+    fn exempt_done_clause_runs_to_eol_without_a_trailing_semicolon() {
+        assert_eq!(split("X/BG [dir] /DONE:[txt $XO]"), vec!["X/BG [dir] /DONE:[txt $XO]"]);
+    }
+
+    #[test]
+    fn exempt_without_a_done_clause_still_strips_brackets() {
+        // Regression: the ordinary bracketed form is unaffected — brackets stripped, chaining resumes.
+        assert_eq!(split("X/BG [dir]; PR next"), vec!["X/BG dir", "PR next"]);
+    }
+
+    #[test]
+    fn exempt_junk_after_done_clause_swallows_the_rest() {
+        // Trailing content after the DONE `]` that isn't `;`/EOL → swallow the whole line.
+        assert_eq!(split("X/BG [dir] /DONE:[txt $XO] junk"), vec!["X/BG [dir] /DONE:[txt $XO] junk"]);
+    }
+
+    #[test]
+    fn parse_exempt_done_tail_extracts_shell_and_done() {
+        assert_eq!(
+            parse_exempt_done_tail("[dir /s] /DONE:[txt $XO]"),
+            Some(("dir /s".to_string(), Some("txt $XO".to_string())))
+        );
+        // The `:` and the surrounding whitespace are optional.
+        assert_eq!(
+            parse_exempt_done_tail("[dir]/DONE[pr done]"),
+            Some(("dir".to_string(), Some("pr done".to_string())))
+        );
+        // A plain bracketed command with no DONE clause.
+        assert_eq!(parse_exempt_done_tail("[dir]"), Some(("dir".to_string(), None)));
+        // Not a clean bracketed form → None (caller treats the tail literally).
+        assert_eq!(parse_exempt_done_tail("dir /s"), None);
+        assert_eq!(parse_exempt_done_tail("[dir] junk"), None);
+        assert_eq!(parse_exempt_done_tail("[dir"), None);
     }
 
     // ---- code verbs (RUNCODE): brackets KEPT, bare form splits normally ----
