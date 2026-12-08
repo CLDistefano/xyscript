@@ -1433,7 +1433,18 @@ impl Vm<'_, '_> {
         // double-eval of any `$(…)` inside. The non-bracket `RUNCODE $var` form still substitutes.
         let runcode_block =
             base.eq_ignore_ascii_case("RUNCODE") && raw_args.trim_start().starts_with('[');
-        let mut args = if runcode_block { String::new() } else { self.subst(raw_args) };
+        // `X [shell] /DONE:[xpl]`: the completion clause must stay RAW (its `$XO`/`$RC` expand when
+        // it RUNS on job completion), so skip the premature whole-tail substitution for the DONE form
+        // — the `X` arm substitutes the shell command itself. Only the genuine DONE form qualifies;
+        // an unterminated `[` or trailing junk still substitutes as before (unchanged behavior).
+        let x_done_block = base.eq_ignore_ascii_case("X")
+            && raw_args.trim_start().starts_with('[')
+            && crate::splitter::parse_exempt_done_tail(raw_args).is_some_and(|(_, d)| d.is_some());
+        let mut args = if runcode_block || x_done_block {
+            String::new()
+        } else {
+            self.subst(raw_args)
+        };
 
         // Point-and-shoot: a file-argument command with NO argument, issued while the caret sits on a
         // file in a DIR listing, operates on THAT file (XyWrite-style). The host returns a path only
@@ -1975,16 +1986,30 @@ impl Vm<'_, '_> {
             "X" => {
                 // `X/BG` runs in the background (worker thread; $XO/$RC arrive later); `X/NV`
                 // fires-and-forgets; bare `X` runs to completion ($RC/$XO set).
-                if vswitches.iter().any(|s| s.eq_ignore_ascii_case("BG")) {
+                let bg = vswitches.iter().any(|s| s.eq_ignore_ascii_case("BG"));
+                // `[shell] /DONE:[xpl]` completion-hook form: the splitter keeps the brackets when a
+                // DONE clause is present, so `raw_args` begins with `[`. Substitute the shell command
+                // now; keep the completion command RAW (it runs — with `$XO`/`$RC` set — when the job
+                // finishes). Any other tail falls through to the ordinary, already-substituted `args`.
+                let (cmd, done) = match crate::splitter::parse_exempt_done_tail(raw_args) {
+                    Some((shell, done)) => (self.subst(&shell), done),
+                    None => (args.clone(), None),
+                };
+                if done.is_some() && !bg {
+                    return Err(XplError::trappable(
+                        "X: /DONE:[…] runs when the job finishes, so it requires /BG",
+                    ));
+                }
+                if bg {
                     let return_var = return_var_switch(&vswitches);
-                    self.host_op(EditorOp::ShellBg { cmd: args.clone(), return_var })?;
+                    self.host_op(EditorOp::ShellBg { cmd, return_var, done })?;
                 } else if vswitches.iter().any(|s| s.eq_ignore_ascii_case("NV")) {
-                    match self.ctx.host.shell_spawn(&args) {
+                    match self.ctx.host.shell_spawn(&cmd) {
                         Ok(()) => {}
                         Err(XplError::Trappable { code, msg }) => self.fail_trap(code, msg),
                         Err(fatal) => return Err(fatal),
                     }
-                } else if let Some((_out, code)) = self.shell_run(&args)? {
+                } else if let Some((_out, code)) = self.shell_run(&cmd)? {
                     *self.ctx.status = Some(format!("exit code {code}"));
                 }
                 Ok(Flow::Next)
@@ -8047,6 +8072,49 @@ mod tests {
         assert!(
             h.log.iter().any(|l| l
                 == r#"RunBackgroundScript { path: "foo.xpl", args: [], return_var: Some("RESULT") }"#),
+            "log = {:?}",
+            h.log
+        );
+    }
+
+    #[test]
+    fn x_bg_done_clause_carries_a_completion_hook() {
+        // `X/BG [cmd] /DONE:[xpl]` passes the shell command (substituted) and the completion command
+        // (kept RAW) through to the host op.
+        let (_, h) = run("X/BG [dir] /DONE:[txt $XO]");
+        assert!(
+            h.log.iter().any(|l| l
+                == r#"ShellBg { cmd: "dir", return_var: None, done: Some("txt $XO") }"#),
+            "log = {:?}",
+            h.log
+        );
+    }
+
+    #[test]
+    fn x_bg_done_defers_dollar_refs_to_completion() {
+        // The completion command must NOT be substituted at launch — `$foo` stays literal so it
+        // resolves when the hook RUNS (with `$XO`/`$RC` set), not now.
+        let (_, h) = run("SET foo = early\nX/BG [dir] /DONE:[pr $foo]");
+        assert!(
+            h.log.iter().any(|l| l
+                == r#"ShellBg { cmd: "dir", return_var: None, done: Some("pr $foo") }"#),
+            "log = {:?}",
+            h.log
+        );
+    }
+
+    #[test]
+    fn x_done_without_bg_is_an_error() {
+        // `/DONE:[…]` runs on completion, so it only makes sense on a background job.
+        assert!(run_res("X [dir] /DONE:[txt $XO]").is_err());
+    }
+
+    #[test]
+    fn x_bg_plain_bracket_has_no_done_hook() {
+        // Regression: the ordinary bracketed form still carries no completion hook.
+        let (_, h) = run("X/BG [dir]");
+        assert!(
+            h.log.iter().any(|l| l == r#"ShellBg { cmd: "dir", return_var: None, done: None }"#),
             "log = {:?}",
             h.log
         );
