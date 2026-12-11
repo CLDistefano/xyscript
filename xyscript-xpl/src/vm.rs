@@ -468,6 +468,7 @@ impl Interpreter {
                     pending: &mut pending,
                     exit_all: &mut exit_all,
                     err_line: 0,
+                    err_col: 0,
                     err_located: false,
                     cur_command: String::new(),
                     cur_file: None,
@@ -602,6 +603,7 @@ impl Interpreter {
                 pending: &mut pending,
                 exit_all: &mut exit_all,
                 err_line: 0,
+                err_col: 0,
                 err_located: false,
                 cur_command: String::new(),
                 cur_file: None,
@@ -657,6 +659,7 @@ impl Interpreter {
                 pending: &mut pending,
                 exit_all: &mut exit_all,
                 err_line: 0,
+                err_col: 0,
                 err_located: false,
                 cur_command: String::new(),
                 cur_file: label.map(|s| s.to_string()),
@@ -666,7 +669,9 @@ impl Interpreter {
                 Ok(o) => o,
                 // A fatal error directly in the top-level file (not already located by a nested RUN)
                 // gets stamped `<file>:<line>` too, so a bad line in `startup.xpl` itself points at it.
-                Err(e) => return Err(locate_top_level(e, label, ctx.err_line, ctx.err_located)),
+                Err(e) => {
+                    return Err(locate_top_level(e, label, ctx.err_line, ctx.err_col, ctx.err_located))
+                }
             }
         };
         if !exit_all {
@@ -704,6 +709,7 @@ impl Interpreter {
                     pending: &mut pending,
                     exit_all: &mut exit_all,
                     err_line: 0,
+                    err_col: 0,
                     err_located: false,
                     cur_command: String::new(),
                     cur_file: None,
@@ -758,6 +764,10 @@ struct ExecCtx<'h> {
     /// file errors, `exec_run` reads this to report `<file>:<line>: …`. Shared across nested executes
     /// (the innermost run overwrites it), so it names the file+line where the failure actually is.
     err_line: usize,
+    /// The 1-based source column of the command currently executing (updated per command, alongside
+    /// `err_line`), so a fatal can report `<file>:<line>:<col>` — pinpointing which `;`-chained or
+    /// same-line command on `err_line` failed.
+    err_col: usize,
     /// Set once `exec_run` has stamped an error with `<file>:<line>` — so an OUTER `RUN` in the same
     /// chain doesn't re-stamp it with the wrong (outer) file/line. Reset with each top-level run.
     err_located: bool,
@@ -1115,7 +1125,8 @@ impl Vm<'_, '_> {
                     self.ip += 1;
                 }
                 Instr::Command { verb, raw_args, span } => {
-                    self.ctx.err_line = span.line; // for `exec_run`'s `<file>:<line>` on failure
+                    self.ctx.err_line = span.line; // for `exec_run`'s `<file>:<line>:<col>` on failure
+                    self.ctx.err_col = span.col;
                     // Remember the triggering command for the error log (verb + raw args).
                     self.ctx.cur_command =
                         if raw_args.is_empty() { verb.clone() } else { format!("{verb} {raw_args}") };
@@ -6217,7 +6228,7 @@ impl Vm<'_, '_> {
                 return e;
             }
             self.ctx.err_located = true;
-            let loc = format!("{}:{}: ", run_file_label(&path), self.ctx.err_line);
+            let loc = format!("{}:{}:{}: ", run_file_label(&path), self.ctx.err_line, self.ctx.err_col);
             match e {
                 XplError::Fatal(m) => XplError::fatal(format!("{loc}{m}")),
                 XplError::Trappable { code, msg } => XplError::Trappable { code, msg: format!("{loc}{msg}") },
@@ -6676,19 +6687,31 @@ fn run_file_label(path: &str) -> &str {
     path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(path)
 }
 
-/// Stamp a TOP-LEVEL run's fatal error with `<file>:<line>: …` when a source `label` is known (a
-/// startup script or a `--run` file) and a nested `RUN` hasn't already located it. `None` label (an
-/// ad-hoc command line) or an already-located error passes through unchanged.
-fn locate_top_level(e: XplError, label: Option<&str>, line: usize, located: bool) -> XplError {
-    match label {
-        Some(l) if !located => {
-            let loc = format!("{}:{}: ", run_file_label(l), line);
-            match e {
-                XplError::Fatal(m) => XplError::fatal(format!("{loc}{m}")),
-                XplError::Trappable { code, msg } => XplError::Trappable { code, msg: format!("{loc}{msg}") },
-            }
-        }
-        _ => e,
+/// Stamp a TOP-LEVEL run's error with its source location when a nested `RUN` hasn't already located
+/// it. With a known `label` (a startup script or a `--run` file) the prefix is `<file>:<line>:<col>: `
+/// (the `file:line:col` shape `NERR`/`GJ` can jump to). With no `label` (an ad-hoc command line) the
+/// prefix is `line L, col C: ` — but only when the location is past the very start `(1, 1)`, so a
+/// plain one-command typo stays clean and only a multi-statement / `;`-chained command gets pinned to
+/// the failing segment. An already-located error (stamped by a nested `RUN`) passes through unchanged.
+fn locate_top_level(
+    e: XplError,
+    label: Option<&str>,
+    line: usize,
+    col: usize,
+    located: bool,
+) -> XplError {
+    if located {
+        return e;
+    }
+    let loc = match label {
+        Some(l) => format!("{}:{}:{}: ", run_file_label(l), line, col),
+        // Ad-hoc command line: locate only when it adds information (not the trivial first command).
+        None if line > 0 && (line, col) != (1, 1) => format!("line {line}, col {col}: "),
+        None => return e,
+    };
+    match e {
+        XplError::Fatal(m) => XplError::fatal(format!("{loc}{m}")),
+        XplError::Trappable { code, msg } => XplError::Trappable { code, msg: format!("{loc}{msg}") },
     }
 }
 
@@ -8682,7 +8705,7 @@ mod tests {
         let mut host = StubHost::default();
         host.files.insert("boot.xpl".into(), "PR one\nNOSUCHVERB here\nPR three".into());
         let err = interp.run("RUN boot.xpl", &mut host).unwrap_err();
-        assert!(err.message().starts_with("boot.xpl:2: "), "located: {}", err.message());
+        assert!(err.message().starts_with("boot.xpl:2:1: "), "located: {}", err.message());
         assert!(err.message().contains("unknown command"), "{}", err.message());
     }
 
@@ -8694,7 +8717,7 @@ mod tests {
         host.files.insert("a.xpl".into(), "PR a\nRUN b.xpl".into());
         host.files.insert("b.xpl".into(), "PR b\nBADVERB\nPR b2".into());
         let err = interp.run("RUN a.xpl", &mut host).unwrap_err();
-        assert!(err.message().starts_with("b.xpl:2: "), "innermost: {}", err.message());
+        assert!(err.message().starts_with("b.xpl:2:1: "), "innermost: {}", err.message());
     }
 
     #[test]
@@ -8714,7 +8737,7 @@ mod tests {
         let err = interp
             .run_sliced_with_args("PR ok\nNOSUCHVERB\n", &[], Some("startup.xpl"), 1000, &mut host)
             .unwrap_err();
-        assert!(err.message().starts_with("startup.xpl:2: "), "{}", err.message());
+        assert!(err.message().starts_with("startup.xpl:2:1: "), "{}", err.message());
     }
 
     #[test]
@@ -8726,7 +8749,54 @@ mod tests {
         let err = interp
             .run_sliced_with_args("PR start\nRUN lib.xpl\n", &[], Some("startup.xpl"), 1000, &mut host)
             .unwrap_err();
-        assert!(err.message().starts_with("lib.xpl:2: "), "innermost wins: {}", err.message());
+        assert!(err.message().starts_with("lib.xpl:2:1: "), "innermost wins: {}", err.message());
+    }
+
+    #[test]
+    fn compile_error_includes_line_and_column() {
+        // A parse error now carries a column as well as a line.
+        let mut interp = Interpreter::new();
+        let mut host = StubHost::default();
+        let err = interp.run("ENDIF", &mut host).unwrap_err();
+        assert!(err.message().starts_with("line 1, col 1: "), "{}", err.message());
+        assert!(err.message().contains("ENDIF without matching IF"), "{}", err.message());
+    }
+
+    #[test]
+    fn lower_error_reports_the_failing_command_column() {
+        // A lower error (BREAK outside a loop) pins the exact column of the offending command — here
+        // the second segment of a `;`-chain, at column 7.
+        let mut interp = Interpreter::new();
+        let mut host = StubHost::default();
+        let err = interp.run("PR a; BREAK", &mut host).unwrap_err();
+        assert!(err.message().starts_with("line 1, col 7: "), "{}", err.message());
+        assert!(err.message().contains("BREAK outside WHILE"), "{}", err.message());
+    }
+
+    #[test]
+    fn command_line_fatal_locates_the_failing_segment() {
+        // A fatal from a typed command line (no file label) is stamped `line L, col C` so a `;`-chain
+        // points at the segment that failed (NOSUCHVERB begins at column 7 of `PR a; NOSUCHVERB`).
+        let mut interp = Interpreter::new();
+        let mut host = StubHost::default();
+        let err = interp
+            .run_sliced_with_args("PR a; NOSUCHVERB", &[], None, 1000, &mut host)
+            .unwrap_err();
+        assert!(err.message().starts_with("line 1, col 7: "), "{}", err.message());
+        assert!(err.message().contains("unknown command"), "{}", err.message());
+    }
+
+    #[test]
+    fn single_command_fatal_is_not_located() {
+        // A lone typed command that fails stays clean — the trivial `(line 1, col 1)` adds nothing,
+        // so no location prefix is stamped.
+        let mut interp = Interpreter::new();
+        let mut host = StubHost::default();
+        let err = interp
+            .run_sliced_with_args("NOSUCHVERB", &[], None, 1000, &mut host)
+            .unwrap_err();
+        assert!(!err.message().starts_with("line "), "no location prefix: {}", err.message());
+        assert!(err.message().contains("unknown command"), "{}", err.message());
     }
 
     #[test]
