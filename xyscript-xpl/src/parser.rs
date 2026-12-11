@@ -816,7 +816,7 @@ fn parse_simple(verb: &str, rest: &str, line: usize, col: usize) -> Result<Stmt,
             };
             Ok(Stmt::Return { value, span })
         }
-        "SET" => parse_set(rest, line),
+        "SET" => parse_set(rest, line, col),
         "LOCAL" => Ok(Stmt::Local { names: name_list(rest), span }),
         "CLEAR" => Ok(Stmt::Clear { names: name_list(rest), span }),
         // Everything else (including SV, CALL, PR, MSG, editor verbs) dispatches
@@ -876,7 +876,7 @@ fn parse_inline_if(rest: &str, line: usize, negated: bool) -> Result<Stmt, Parse
 }
 
 /// `SET name = expr` or `SET name[index] = expr`.
-fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
+fn parse_set(rest: &str, line: usize, col: usize) -> Result<Stmt, ParseError> {
     // The assignment `=` is the first `=` at bracket depth 0 (so an index
     // expression containing `==`/`<=` doesn't fool us).
     let eq = assignment_eq(rest)
@@ -926,7 +926,7 @@ fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
             }
             None => rhs,
         };
-        return Ok(Stmt::SetIndex { name, index, expr, span: Span::new(line) });
+        return Ok(Stmt::SetIndex { name, index, expr, span: Span::at(line, col) });
     }
 
     let name = fold_ident(lhs);
@@ -934,7 +934,7 @@ fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
         Some(op) => Expr::Binary(op, Box::new(Expr::Var(name.clone())), Box::new(rhs)),
         None => rhs,
     };
-    Ok(Stmt::Set { name, expr, span: Span::new(line) })
+    Ok(Stmt::Set { name, expr, span: Span::at(line, col) })
 }
 
 /// The arithmetic [`BinOp`] for a compound-assignment sigil byte (`+= -= *= /= ^=`), else `None`.

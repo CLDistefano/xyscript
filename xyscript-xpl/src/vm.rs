@@ -1039,6 +1039,13 @@ impl Vm<'_, '_> {
             // Clone the current instruction so the `&self.code` borrow ends
             // before we mutate VM state. Programs are small; this is fine.
             let instr = self.code[self.ip].clone();
+            // Keep the error location current for EVERY statement that carries a span (not just
+            // commands), so a fatal from a `SET`/`IF`/`RETURN` expression — e.g. a bad-arity function
+            // on a right-hand side — is reported at the line and column that actually triggered it.
+            if let Some(sp) = instr.span() {
+                self.ctx.err_line = sp.line;
+                self.ctx.err_col = sp.col;
+            }
             match instr {
                 Instr::Exit => break,
                 // EXITALL: end this script AND signal every enclosing/parked script to abort.
@@ -1125,8 +1132,7 @@ impl Vm<'_, '_> {
                     self.ip += 1;
                 }
                 Instr::Command { verb, raw_args, span } => {
-                    self.ctx.err_line = span.line; // for `exec_run`'s `<file>:<line>:<col>` on failure
-                    self.ctx.err_col = span.col;
+                    // `err_line`/`err_col` were set from `span` at the top of the loop.
                     // Remember the triggering command for the error log (verb + raw args).
                     self.ctx.cur_command =
                         if raw_args.is_empty() { verb.clone() } else { format!("{verb} {raw_args}") };
@@ -8784,6 +8790,18 @@ mod tests {
             .unwrap_err();
         assert!(err.message().starts_with("line 1, col 7: "), "{}", err.message());
         assert!(err.message().contains("unknown command"), "{}", err.message());
+    }
+
+    #[test]
+    fn set_expression_fatal_is_located_at_its_line() {
+        // A fatal from a SET right-hand side (not a command) must be stamped at the line that
+        // triggered it. Regression: location used to update only on `Instr::Command`, so an error in
+        // a leading run of assignments reported the stale initial `1:1` instead of line 2.
+        let mut interp = Interpreter::new();
+        let mut host = StubHost::default();
+        host.files.insert("bad.xpl".into(), "SET a = 1\nSET b = 1 / 0\nPR done".into());
+        let err = interp.run("RUN bad.xpl", &mut host).unwrap_err();
+        assert!(err.message().starts_with("bad.xpl:2:1: "), "located at line 2: {}", err.message());
     }
 
     #[test]

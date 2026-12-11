@@ -57,6 +57,27 @@ pub enum Instr {
     CaptureEnd,
 }
 
+impl Instr {
+    /// The source span of this instruction, when it has one. The span-less control instructions
+    /// (`Jump`/`Exit`/`ExitAll`/`CaptureEnd`) return `None` — none of them evaluates a user
+    /// expression, so none can raise a located error. The VM reads this before each instruction to
+    /// keep `err_line`/`err_col` current, so a fatal from *any* statement (not just a command — e.g.
+    /// a bad-arity function on a `SET` right-hand side) is reported at the failing line and column.
+    pub(crate) fn span(&self) -> Option<Span> {
+        match self {
+            Instr::Command { span, .. }
+            | Instr::SetVar { span, .. }
+            | Instr::SetIndexVar { span, .. }
+            | Instr::JumpUnless { span, .. }
+            | Instr::Local { span, .. }
+            | Instr::Clear { span, .. }
+            | Instr::Return { span, .. }
+            | Instr::CaptureBegin { span, .. } => Some(*span),
+            Instr::Jump(_) | Instr::Exit | Instr::ExitAll | Instr::CaptureEnd => None,
+        }
+    }
+}
+
 /// A lowered program: a flat instruction vector plus the sub-name → entry map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
