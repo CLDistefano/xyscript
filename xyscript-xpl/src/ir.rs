@@ -57,6 +57,27 @@ pub enum Instr {
     CaptureEnd,
 }
 
+impl Instr {
+    /// The source span of this instruction, when it has one. The span-less control instructions
+    /// (`Jump`/`Exit`/`ExitAll`/`CaptureEnd`) return `None` — none of them evaluates a user
+    /// expression, so none can raise a located error. The VM reads this before each instruction to
+    /// keep `err_line`/`err_col` current, so a fatal from *any* statement (not just a command — e.g.
+    /// a bad-arity function on a `SET` right-hand side) is reported at the failing line and column.
+    pub(crate) fn span(&self) -> Option<Span> {
+        match self {
+            Instr::Command { span, .. }
+            | Instr::SetVar { span, .. }
+            | Instr::SetIndexVar { span, .. }
+            | Instr::JumpUnless { span, .. }
+            | Instr::Local { span, .. }
+            | Instr::Clear { span, .. }
+            | Instr::Return { span, .. }
+            | Instr::CaptureBegin { span, .. } => Some(*span),
+            Instr::Jump(_) | Instr::Exit | Instr::ExitAll | Instr::CaptureEnd => None,
+        }
+    }
+}
+
 /// A lowered program: a flat instruction vector plus the sub-name → entry map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -70,11 +91,19 @@ pub struct Program {
 pub struct LowerError {
     pub msg: String,
     pub line: usize,
+    /// 1-based column of the offending statement, when known (`0` = unknown). Sites that lower from
+    /// a statement [`Span`](ast::Span) pass it via [`LowerError::at`]; label-fixup sites (which carry
+    /// only a line) leave it `0`.
+    pub col: usize,
 }
 
 impl LowerError {
     fn new(msg: impl Into<String>, line: usize) -> LowerError {
-        LowerError { msg: msg.into(), line }
+        LowerError { msg: msg.into(), line, col: 0 }
+    }
+    /// A lower error with a known column (from the statement's span).
+    fn at(msg: impl Into<String>, line: usize, col: usize) -> LowerError {
+        LowerError { msg: msg.into(), line, col }
     }
 }
 
@@ -117,11 +146,11 @@ pub fn lower_with(
 struct Lowerer {
     code: Vec<Instr>,
     labels: HashMap<String, usize>,
-    /// (instruction index of the placeholder Jump, target label, line).
-    goto_fixups: Vec<(usize, String, usize)>,
+    /// (instruction index of the placeholder Jump, target label, line, col).
+    goto_fixups: Vec<(usize, String, usize, usize)>,
     loops: Vec<LoopCtx>,
-    /// Subs to emit after the main program: (name, body, line).
-    subs_deferred: Vec<(String, Vec<Stmt>, usize)>,
+    /// Subs to emit after the main program: (name, body, line, col).
+    subs_deferred: Vec<(String, Vec<Stmt>, usize, usize)>,
     subs: HashMap<String, usize>,
     /// Per-`FOR` counter, for unique hidden temp-variable names (`#FOR_END0`, …).
     for_seq: usize,
@@ -167,13 +196,14 @@ impl Lowerer {
         let saved_labels = std::mem::take(&mut self.labels);
         let saved_gotos = std::mem::take(&mut self.goto_fixups);
         self.lower_stmts(stmts)?;
-        for (idx, label, line) in std::mem::take(&mut self.goto_fixups) {
+        for (idx, label, line, col) in std::mem::take(&mut self.goto_fixups) {
             match self.labels.get(&label) {
                 Some(&addr) => self.code[idx] = Instr::Jump(addr),
                 None => {
-                    return Err(LowerError::new(
+                    return Err(LowerError::at(
                         format!("GOTO unknown label :{label}"),
                         line,
+                        col,
                     ))
                 }
             }
@@ -186,9 +216,9 @@ impl Lowerer {
     /// Emit any subs deferred during the most recent lowering. A sub body may
     /// defer further subs; the loop drains them all. Each is its own routine.
     fn drain_deferred_subs(&mut self) -> Result<(), LowerError> {
-        while let Some((name, body, line)) = self.subs_deferred.pop() {
+        while let Some((name, body, line, col)) = self.subs_deferred.pop() {
             if self.subs.contains_key(&name) {
-                return Err(LowerError::new(format!("duplicate SUB {name:?}"), line));
+                return Err(LowerError::at(format!("duplicate SUB {name:?}"), line, col));
             }
             let entry = self.code.len();
             self.subs.insert(name, entry);
@@ -232,16 +262,17 @@ impl Lowerer {
             Stmt::Label { name, span } => {
                 // The label's address is the next instruction emitted.
                 if self.labels.insert(name.clone(), self.code.len()).is_some() {
-                    return Err(LowerError::new(
+                    return Err(LowerError::at(
                         format!("duplicate label :{name}"),
                         span.line,
+                        span.col,
                     ));
                 }
             }
             Stmt::Goto { label, span } => {
                 let idx = self.code.len();
                 self.code.push(Instr::Jump(usize::MAX)); // placeholder
-                self.goto_fixups.push((idx, label.clone(), span.line));
+                self.goto_fixups.push((idx, label.clone(), span.line, span.col));
             }
             Stmt::If { arms, els, span } => self.lower_if(arms, els, *span)?,
             Stmt::While { cond, body, span } => self.lower_while(cond, body, *span)?,
@@ -250,7 +281,7 @@ impl Lowerer {
                 self.lower_switch(scrutinee, arms, default, *span)?
             }
             Stmt::Sub { name, body, span } => {
-                self.subs_deferred.push((name.clone(), body.clone(), span.line));
+                self.subs_deferred.push((name.clone(), body.clone(), span.line, span.col));
             }
             Stmt::Capture { var, body, span } => {
                 self.code.push(Instr::CaptureBegin { var: var.clone(), span: *span });
@@ -262,7 +293,7 @@ impl Lowerer {
                 self.code.push(Instr::Jump(usize::MAX)); // placeholder
                 match self.loops.last_mut() {
                     Some(l) => l.break_fixups.push(idx),
-                    None => return Err(LowerError::new("BREAK outside WHILE", span.line)),
+                    None => return Err(LowerError::at("BREAK outside WHILE", span.line, span.col)),
                 }
             }
             Stmt::Continue(span) => {
@@ -270,7 +301,7 @@ impl Lowerer {
                 self.code.push(Instr::Jump(usize::MAX)); // placeholder, patched at loop end
                 match self.loops.last_mut() {
                     Some(l) => l.continue_fixups.push(idx),
-                    None => return Err(LowerError::new("CONTINUE outside a loop", span.line)),
+                    None => return Err(LowerError::at("CONTINUE outside a loop", span.line, span.col)),
                 }
             }
             Stmt::Return { value, span } => {
@@ -510,8 +541,19 @@ pub fn compile_with_library(
     source: &str,
     extra_subs: &[(String, Vec<Stmt>)],
 ) -> Result<Program, String> {
-    let ast = crate::parser::parse(source).map_err(|e| format!("line {}: {}", e.line, e.msg))?;
-    lower_with(&ast, extra_subs).map_err(|e| format!("line {}: {}", e.line, e.msg))
+    let ast =
+        crate::parser::parse(source).map_err(|e| compile_err_prefix(e.line, e.col, &e.msg))?;
+    lower_with(&ast, extra_subs).map_err(|e| compile_err_prefix(e.line, e.col, &e.msg))
+}
+
+/// Format a compile error's location prefix: `line L, col C: msg` when the column is known, else
+/// `line L: msg`. Shared by the parse and lower error paths so both read the same way.
+fn compile_err_prefix(line: usize, col: usize, msg: &str) -> String {
+    if col > 0 {
+        format!("line {line}, col {col}: {msg}")
+    } else {
+        format!("line {line}: {msg}")
+    }
 }
 
 /// Lower already-folded label sugar — exposed for tests.
