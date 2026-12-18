@@ -539,7 +539,7 @@ SUB ecp
 	LOCAL cmnd fnm
 	IF $OS == "windows"; SET cmnd = "copy/y"; ELSE; SET cmnd = "\\cp"; EI
 	IF $D1; SET fnm = $DR; ELSE; SET fnm = $FP; EI
-	X [$cmnd $fnm $1]
+	X $cmnd "$fnm" $1
 	IF $RC > 0; PR Error: $RC
 		ELSE; PR; MSG /T:1 Copied.; EI
 ENDSUB
@@ -556,7 +556,7 @@ SUB emv
 	LOCAL cmnd fnm
 	IF $OS == "windows"; SET cmnd = "move/y"; ELSE; SET cmnd = "\\mv"; EI
 	IF $D1; SET fnm = $DR; ELSE; SET fnm = $FP; EI
-	X $cmnd $fnm $1
+	X $cmnd "$fnm" $1
 	IF $RC > 0; PR Error: $RC
 		ELSE; PR; MSG /T:1 Moved.; EI
 ENDSUB
