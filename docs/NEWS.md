@@ -10,6 +10,19 @@ requests since the last tag; trim it to the user-facing highlights before taggin
 
 ## Unreleased
 
+- **Errors now point to where they happened.** XPL error messages now carry a
+  line and column. A mistake in a `RUN` file reads `script.xpl:2:1: …` (the same
+  `file:line:col` form that `NERR` and `GJ` jump to), and an error in a typed
+  command or `;`-chain reads `line 1, col 7: …`, pinning the exact segment that
+  failed. This covers both compile errors (syntax, unmatched `ENDIF`, …) and
+  runtime errors — including those raised inside a `SET`/`IF`/`RETURN` expression,
+  not just commands. A lone one-word typo stays clean (no noisy `1:1` prefix).
+- **Run something when a background job finishes.** `X/BG [cmd] /DONE:[xpl]` runs
+  the XPL in the `/DONE:` brackets the moment the background command completes —
+  while the editor stays fully responsive the whole time (unlike `WAIT/J`, which
+  blocks until the job ends). The hook sees that job's own `$XO` (its output) and
+  `$RC` (its exit code), so you can, for example, show a message or open the
+  results only once the work is actually done.
 - **Closing a Console split pane returns you to your file.** When you open the
   `*Console*` beside a file with `SW/H` or `SW/V` and then close it with `AB`, the
   split now collapses and focus returns to the tab you opened it from — the
