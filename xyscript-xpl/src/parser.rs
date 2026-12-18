@@ -20,16 +20,21 @@ use crate::expr::{self, BinOp, Expr};
 use crate::splitter::split_commands_indexed;
 use crate::value::fold_ident;
 
-/// A parse error with the offending source line (1-based).
+/// A parse error with the offending source line and column (1-based).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub msg: String,
     pub line: usize,
+    /// 1-based column of the offending command on its line. The error sites track only the line;
+    /// `parse` fills this in at the boundary from the flattened `RawCmd` table (each command carries
+    /// its source column). `0` means "unknown / not yet filled".
+    pub col: usize,
 }
 
 impl ParseError {
     fn new(msg: impl Into<String>, line: usize) -> ParseError {
-        ParseError { msg: msg.into(), line }
+        // `col` is resolved at the `parse` boundary (see `fill_col`), so error sites stay line-only.
+        ParseError { msg: msg.into(), line, col: 0 }
     }
 }
 
@@ -44,8 +49,17 @@ struct RawCmd {
 /// Parse a whole script (or a single line) into a [`Program`].
 pub fn parse(source: &str) -> Result<Program, ParseError> {
     let cmds = flatten(source);
+    // Snapshot each line's first-command column before the Parser consumes `cmds`, so a parse error
+    // (which tracks only its line) can be resolved to a column at the boundary below.
+    let line_cols: Vec<(usize, usize)> = cmds.iter().map(|c| (c.line, c.col)).collect();
+    let fill_col = |mut e: ParseError| {
+        if e.col == 0 {
+            e.col = line_cols.iter().find(|(l, _)| *l == e.line).map(|(_, c)| *c).unwrap_or(1);
+        }
+        e
+    };
     let mut p = Parser { cmds, pos: 0 };
-    let (stmts, term) = p.parse_block()?;
+    let (stmts, term) = p.parse_block().map_err(fill_col)?;
     // At the top level, the only legal terminator is end-of-input.
     match term {
         Term::End => Ok(Program { stmts }),
@@ -68,6 +82,7 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
             Err(ParseError::new("ENDSWITCH without matching SWITCH", p.last_line()))
         }
     }
+    .map_err(fill_col)
 }
 
 /// Split source into logical lines (joining line-continuation `\`), each into `;`-separated commands.
@@ -801,7 +816,7 @@ fn parse_simple(verb: &str, rest: &str, line: usize, col: usize) -> Result<Stmt,
             };
             Ok(Stmt::Return { value, span })
         }
-        "SET" => parse_set(rest, line),
+        "SET" => parse_set(rest, line, col),
         "LOCAL" => Ok(Stmt::Local { names: name_list(rest), span }),
         "CLEAR" => Ok(Stmt::Clear { names: name_list(rest), span }),
         // Everything else (including SV, CALL, PR, MSG, editor verbs) dispatches
@@ -861,7 +876,7 @@ fn parse_inline_if(rest: &str, line: usize, negated: bool) -> Result<Stmt, Parse
 }
 
 /// `SET name = expr` or `SET name[index] = expr`.
-fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
+fn parse_set(rest: &str, line: usize, col: usize) -> Result<Stmt, ParseError> {
     // The assignment `=` is the first `=` at bracket depth 0 (so an index
     // expression containing `==`/`<=` doesn't fool us).
     let eq = assignment_eq(rest)
@@ -911,7 +926,7 @@ fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
             }
             None => rhs,
         };
-        return Ok(Stmt::SetIndex { name, index, expr, span: Span::new(line) });
+        return Ok(Stmt::SetIndex { name, index, expr, span: Span::at(line, col) });
     }
 
     let name = fold_ident(lhs);
@@ -919,7 +934,7 @@ fn parse_set(rest: &str, line: usize) -> Result<Stmt, ParseError> {
         Some(op) => Expr::Binary(op, Box::new(Expr::Var(name.clone())), Box::new(rhs)),
         None => rhs,
     };
-    Ok(Stmt::Set { name, expr, span: Span::new(line) })
+    Ok(Stmt::Set { name, expr, span: Span::at(line, col) })
 }
 
 /// The arithmetic [`BinOp`] for a compound-assignment sigil byte (`+= -= *= /= ^=`), else `None`.
