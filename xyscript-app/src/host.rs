@@ -3290,6 +3290,12 @@ pub struct AppHost {
     /// The tab that was active just BEFORE the current one (by stable `DocId`), updated on every
     /// deliberate switch AND on opening a new tab. `CLOSEBACK` closes back to this. Session-only.
     focus_prev: Option<crate::panes::DocId>,
+    /// The tab the `*Console*` was opened FROM — recorded the first time focus enters the Console
+    /// (via `SH`, an `X/BG` reveal, or clicking its tab) and held STABLE across later navigation, so
+    /// closing the Console returns there "to the tab it was opened from" even after you peek at other
+    /// tabs first. The volatile `focus_prev` can't carry this (navigation overwrites it). Cleared when
+    /// the Console closes, so the next `SH` records a fresh opener. Session-only.
+    console_opener: Option<crate::panes::DocId>,
     /// Last-seen on-disk modification time per open file (keyed by the stable `DocId`), for
     /// `AUTOREOPEN` change detection. Baselined on first poll and after each save/reload. Session-only.
     disk_mtimes: HashMap<crate::panes::DocId, std::time::SystemTime>,
@@ -3855,6 +3861,7 @@ impl AppHost {
             dim_on_blur: false, // off by default
             close_back: false, // off by default: AB backs up to the left neighbor
             focus_prev: None,
+            console_opener: None,
             ul_spaces: true, // underline through spaces by default (matches selection styling)
             #[cfg(feature = "email")]
             smtp_url: String::new(),
@@ -5819,7 +5826,22 @@ impl AppHost {
         self.focus_prev = self.docs.get(self.active).map(|d| d.id());
         self.alt_active = Some(self.active);
         self.active = i;
+        // Entering the Console (e.g. clicking its tab) for the first time records its opener.
+        if self.docs.get(i).and_then(|d| d.label()) == Some(SHELL_OUTPUT_NAME) {
+            self.note_console_opener(self.focus_prev);
+        }
         self.sync_panes();
+    }
+
+    /// Record the tab the `*Console*` was opened from — but only the FIRST time focus enters it (the
+    /// opener is held stable across later navigation until the Console closes). `from` is the tab being
+    /// left; a `None` or a repeat call is ignored. See the `console_opener` field.
+    fn note_console_opener(&mut self, from: Option<crate::panes::DocId>) {
+        if self.console_opener.is_none() {
+            if let Some(id) = from {
+                self.console_opener = Some(id);
+            }
+        }
     }
 
     /// Keep the split-pane layout consistent with the shared tab list and `active` — the stable-views
@@ -5952,12 +5974,19 @@ impl AppHost {
     /// needed, and making sure it's marked visible). If it's already shown in a pane, just focus that
     /// pane. Splits DIRECTLY with the SO buffer's id — no throwaway empty pane — since it pre-exists.
     pub fn pane_open_shell(&mut self, dir: crate::panes::Split) -> Result<(), String> {
+        // The pane we're splitting FROM is the Console's opener — captured before the split (the
+        // focused pane's doc = `active`), so closing the Console pane (`AB`) returns focus there. A
+        // split doesn't touch `focus_prev`/`switch_buffer`, so this is the only chance to record it.
+        let opener = self.docs.get(self.active).map(|d| d.id());
         let idx = self.shell_output_doc_index(); // find-or-create the SO buffer
         self.shell_output_visible = true; // showing it in a pane implies it's visible
         let so_id = self.docs[idx].id();
         if self.panes.focus_doc_if_shown(so_id) {
             self.adopt_pane_focus(); // already in a pane → just focus it
             return Ok(());
+        }
+        if opener != Some(so_id) {
+            self.note_console_opener(opener); // first-entry only; held stable until the Console closes
         }
         match self.panes.split(dir, so_id, crate::panes::Side::Second) {
             Ok(_) => {
@@ -6906,6 +6935,7 @@ impl AppHost {
             // Remember where we came from so closing the Console returns there (see `OpenConsole`).
             if self.active != idx {
                 self.focus_prev = self.docs.get(self.active).map(|d| d.id());
+                self.note_console_opener(self.focus_prev);
             }
             self.active = idx;
             self.set_focus(Target::Document);
@@ -10242,13 +10272,31 @@ impl AppHost {
                 self.record_closed(path, caret);
             }
         }
-        // `CLOSEBACK on`: land on the LAST-VISITED tab (resolved by stable id, so it survives the index
-        // shift) rather than the left neighbor — e.g. return to the DIR listing a file was opened from.
-        // The `*Console*` tab is a transient overlay you `SH` into, so it ALWAYS closes back to the tab
-        // it was opened from (regardless of `CLOSEBACK`): its index is pinned at creation time, so the
-        // left-neighbor fallback would land on an arbitrary tab. Both resolve `focus_prev` by stable id.
+        // Where `AB` lands, resolved by STABLE id below (so it survives the index shift from removal);
+        // the first candidate that still exists wins, else the left-neighbor fallback:
+        //  - closing the `*Console*`: the tab it was OPENED FROM (stable, regardless of `CLOSEBACK`),
+        //    else the last-visited tab. A fresh-opener fallback matters because the Console's index is
+        //    pinned at creation, so the left neighbor would be an arbitrary tab.
+        //  - `CLOSEBACK on` (any other tab): the last-visited tab — e.g. the DIR listing it opened from.
         let closing_console = self.docs[self.active].label() == Some(SHELL_OUTPUT_NAME);
-        let back_target = (self.close_back || closing_console).then_some(self.focus_prev).flatten();
+        let candidates: [Option<crate::panes::DocId>; 2] = if closing_console {
+            [self.console_opener, self.focus_prev]
+        } else if self.close_back {
+            [self.focus_prev, None]
+        } else {
+            [None, None]
+        };
+        if closing_console {
+            self.console_opener = None; // consumed; the next SH records a fresh opener
+        }
+        // The Console is a transient overlay: when it's shown in a SPLIT pane (`SW/H` / `SW/V`),
+        // closing it drops that pane so the overlay fully disappears and you're back to a single view
+        // — mirroring how closing it as a tab (`SH`) returns you to one buffer. Without this, the
+        // stable-views rule below would instead repoint the Console's pane to an arbitrary other file.
+        // The focused pane IS the Console's here; collapse it before removing the buffer.
+        if closing_console && self.panes.pane_count() > 1 {
+            self.panes.close_focused();
+        }
         self.docs.remove(self.active);
         // Removing shifts every index after `active`, so the stored alternate would point at the
         // wrong (or a gone) tab — drop it. `BUFALT` falls back to `BUFPREV` until the next switch.
@@ -10257,8 +10305,12 @@ impl AppHost {
         if self.docs.is_empty() {
             self.docs.push(Document::new());
             self.active = 0;
-        } else if let Some(idx) = back_target.and_then(|id| self.docs.iter().position(|d| d.id() == id)) {
-            self.active = idx; // CLOSEBACK: the last-visited tab
+        } else if let Some(idx) = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.docs.iter().position(|d| d.id() == id))
+        {
+            self.active = idx; // returned to the opener / last-visited tab
         } else {
             // End on the PREVIOUS (left) buffer, not the next: closing tab N lands on N-1 (closing
             // the first tab lands on the new first). `BUFPREV`-style "back up" feel on `AB`.
@@ -13083,10 +13135,12 @@ impl Host for AppHost {
                     // Console is a transient overlay you `SH` into from some document; `AB` should
                     // pop back to THAT document, not the Console tab's left neighbor (its index is
                     // pinned at creation time, so the neighbor is an arbitrary tab — the source of
-                    // the "sometimes returns to the wrong file" surprise). Skip when we're already
-                    // on the Console, so a re-`SH` doesn't record the Console onto itself.
+                    // the "sometimes returns to the wrong file" surprise). The opener is held stable
+                    // (not re-recorded on a re-`SH`) so peeking at other tabs first doesn't lose it.
+                    // Skip when we're already on the Console, so a re-`SH` doesn't record it onto itself.
                     if self.active != idx {
                         self.focus_prev = self.docs.get(self.active).map(|d| d.id());
+                        self.note_console_opener(self.focus_prev);
                     }
                     self.active = idx;
                     self.set_focus(Target::Document);
@@ -18224,6 +18278,48 @@ mod tests {
         h.editor_op(EditorOp::CloseBuffer).unwrap();
         assert_eq!(h.docs[h.active].id(), b_id, "AB should return to File B, not File A");
         assert_ne!(h.docs[h.active].id(), a_id);
+    }
+
+    #[test]
+    fn closing_a_console_pane_returns_focus_to_the_tab_it_split_from() {
+        // `SW/H` / `SW/V` open the Console in a split pane (not a tab switch), so the tab-focus paths
+        // never recorded its opener. Reported: closing that Console pane didn't return to the file it
+        // was split from. `pane_open_shell` now records the opener like the SH path.
+        use super::{AppHost, Document, EditorOp, SHELL_OUTPUT_NAME};
+        use xyscript_xpl::Host;
+        let mut h = AppHost::new();
+        h.docs.clear();
+        h.docs.push(Document::new()); // 0 = File A (the opener)
+        h.docs.push(Document::new()); // 1 = File B
+        let a_id = h.docs[0].id();
+        let b_id = h.docs[1].id();
+        h.active = 0; // working in File A, single pane
+        h.sync_panes();
+
+        // `SW/V`: show the Console in a side-by-side split. Focus moves into the Console pane.
+        h.editor_op(EditorOp::PaneShell { stacked: false }).unwrap();
+        assert_eq!(h.docs[h.active].label(), Some(SHELL_OUTPUT_NAME), "focus is in the Console pane");
+        assert!(h.pane_count() > 1, "SW/V created a split");
+
+        // `AB` closes the Console buffer AND collapses its pane (the overlay fully disappears), landing
+        // focus on File A — the tab the split was opened from — not File B (the old left-neighbor bug).
+        // File B stays open as a background tab; only the split goes away.
+        h.editor_op(EditorOp::CloseBuffer).unwrap();
+        assert_eq!(h.pane_count(), 1, "the Console pane collapsed; no lingering split");
+        assert_eq!(h.docs[h.active].id(), a_id, "focus returns to the opener (A), not B");
+        assert!(h.docs.iter().any(|d| d.id() == b_id), "File B is still open as a tab");
+
+        // Single-file case (the common one): File A + Console in a split, nothing else open.
+        let mut h = AppHost::new();
+        h.docs.clear();
+        h.docs.push(Document::new()); // A
+        let a_id = h.docs[0].id();
+        h.active = 0;
+        h.sync_panes();
+        h.editor_op(EditorOp::PaneShell { stacked: false }).unwrap();
+        h.editor_op(EditorOp::CloseBuffer).unwrap();
+        assert_eq!(h.pane_count(), 1, "the split collapsed back to a single pane");
+        assert_eq!(h.docs[h.active].id(), a_id, "back on File A");
     }
 
     #[test]

@@ -12847,6 +12847,48 @@ msg.bookmark.nav_moved = kirjanmerkki {index}/{total} — siirretty
     }
 
     #[test]
+    fn closing_the_console_returns_to_its_opener_after_navigating() {
+        // The reported bug: closing the Console didn't honour "return to the tab it was opened from"
+        // once you'd navigated after opening it. The Console's return target used the volatile
+        // `focus_prev` (last-visited), which navigation overwrote — so closing it landed on the last
+        // tab you'd visited, not the one you launched it from. A stable per-Console opener fixes it.
+        let setup = || {
+            let mut e = ed();
+            e.host_mut().virtual_fs = true;
+            e.host_mut().files.insert("a.txt".into(), "AAA".into());
+            e.host_mut().files.insert("b.txt".into(), "BBB".into());
+            e.run_command("OPEN a.txt"); // tab 0
+            e.run_command("OPEN b.txt"); // tab 1
+            e.run_command("BUFGO 1"); // -> a (tab 0) — the tab we'll open the Console FROM
+            assert_eq!(e.document().text(), "AAA");
+            e.run_command("SH"); // Console = tab 2, opened FROM a
+            // Peek at b, then return to the Console — this is what used to lose the opener.
+            e.run_command("BUFGO 2"); // b (tab 1)
+            assert_eq!(e.document().text(), "BBB");
+            e.run_command("BUFGO 3"); // back to the Console (tab 2)
+            e
+        };
+        // Independent of CLOSEBACK: the Console always returns to its opener (a), never the peeked b.
+        let mut e = setup();
+        e.run_command("AB");
+        assert_eq!(e.document().text(), "AAA", "console returns to its opener (a), not last-visited (b)");
+
+        let mut e = setup();
+        e.run_command("CLOSEBACK on");
+        e.run_command("AB");
+        assert_eq!(e.document().text(), "AAA", "with CLOSEBACK on too: opener (a), not last-visited (b)");
+
+        // A fresh SH after closing records a NEW opener (the stale one was cleared on close).
+        let mut e = setup();
+        e.run_command("AB"); // back to a; console closed, opener cleared
+        e.run_command("BUFGO 2"); // now on b (tab 1)
+        assert_eq!(e.document().text(), "BBB");
+        e.run_command("SH"); // re-open the Console FROM b
+        e.run_command("AB");
+        assert_eq!(e.document().text(), "BBB", "a re-opened Console tracks its new opener (b)");
+    }
+
+    #[test]
     fn sh_opens_the_console_and_shprompt_persists() {
         let mut e = ed();
         e.host_mut().virtual_fs = true;
