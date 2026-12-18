@@ -8,6 +8,16 @@ Each `## v…` section below is the text that tab displays. When a release is cu
 `packaging/gen-news.py <version>` scaffolds a fresh section from the merged pull
 requests since the last tag; trim it to the user-facing highlights before tagging.
 
+## Unreleased
+
+- **Closing a Console split pane returns you to your file.** When you open the
+  `*Console*` beside a file with `SW/H` or `SW/V` and then close it with `AB`, the
+  split now collapses and focus returns to the tab you opened it from — the
+  overlay fully goes away instead of leaving a second pane on an unrelated file.
+  The same "return to the tab it was opened from" now also holds after you've
+  navigated to other tabs in between. This matches how closing the Console as a
+  tab (`SH`) already behaved.
+
 ## v0.1.18
 
 *2026-12-05*
