@@ -714,7 +714,10 @@ pub enum EditorOp {
     /// continues immediately. Output streams to `*Shell Output*`; exit sets `$XO`/`$RC`. Listed
     /// by `JOBS`, counted by `$JOBS`. Trust-gated like the other shell verbs. `return_var`
     /// (`X/BG/R:<var>`) names a parent variable to receive the job's full output on completion.
-    ShellBg { cmd: String, return_var: Option<String> },
+    /// `done` (`X/BG [cmd] /DONE:[xpl]`) is XPL the editor dispatches when the job finishes — a
+    /// completion hook that runs WITHOUT parking the editor (`$XO`/`$RC` are set to the job's result
+    /// first). Kept raw so its own `$`-refs expand on completion, not at launch.
+    ShellBg { cmd: String, return_var: Option<String>, done: Option<String> },
     /// `KILL <id>` — terminate the running background job with that id.
     Kill(u64),
     /// `SL` — save every named, modified buffer; unnamed (never-saved) buffers are skipped

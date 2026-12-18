@@ -1980,6 +1980,15 @@ with its own state — it cannot see or change your live document. Each job's ou
 command line, and the cursor rests at the top of that block, so the tab shows the newest job from its
 start rather than scrolling to the bottom.]
 
+#tip("Acting on a finished job")[To wait for a job, park the script with #raw("WAIT/J $LJ") (then read
+#raw("$XO")/#raw("$RC")) — but while a script waits it owns the interpreter, so the keyboard is inert until
+it resumes. When you'd rather keep editing and have something happen *automatically* on completion, give
+#raw("X/BG") a completion hook: #raw("X/BG [dir /s C:\\*.txt] /DONE:[txt $XO]") runs the bracketed command
+in the background and, when it finishes, dispatches the #raw("/DONE:[…]") body as an ordinary command —
+here popping the output in a window. No #raw("WAIT"), so the editor stays live throughout; the hook's
+#raw("$XO")/#raw("$RC") are that job's result (even if several jobs finish together). #raw("/DONE:[…]")
+requires #raw("/BG"); the `:` is optional, and #raw(";")-chaining resumes after the hook's #raw("]").]
+
 // ===================================================================================================
 = Preview, PDF Export, and Field Expansion
 

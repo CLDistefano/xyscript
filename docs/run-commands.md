@@ -89,6 +89,20 @@ Notes:
 - The delivered value is the job's complete output, including the trailing newline — `TRIM` it if you need it bare.
 - `/R:<var>` works on `X/BG` too (e.g. `X/BG/R:out dir`).
 
+### Run a command when the job finishes: `/DONE:[…]`
+
+`WAIT/J` is a *script-logic* pause: while a script waits, it owns the interpreter, so the editor ignores your keystrokes until the job finishes. When you'd rather keep editing and have something happen **automatically** on completion, give `X/BG` a completion hook:
+
+```
+X/BG [dir /s C:\*.txt] /DONE:[txt $XO]
+```
+
+The bracketed command runs in the background; when it finishes, the `/DONE:[…]` body is dispatched as an ordinary command — here `TXT $XO` pops the output in a window. No `WAIT`, so the editor stays fully live the whole time.
+
+- **The shell command and the hook are each wrapped in `[…]`.** The shell command's `$`-refs expand at launch; the hook's expand when it **runs**, so `$XO`/`$RC` inside it are *this job's* result (set for you just before the hook fires — correct even if several jobs finish together). The `:` is optional (`/DONE [txt $XO]` works too), and `;`-chaining resumes after the hook's `]`.
+- **The hook runs with whatever trust is in effect when the job finishes**, and can read the variables your launching script set. It's dispatched like any command, so it can `ME` a file, `TXT`/`MSG` a result, launch another `X/BG`, and so on.
+- **`/DONE:[…]` requires `/BG`** — it only makes sense on a job that finishes later. Pair it with `/R:<var>` if you also want the raw output in a variable: `X/BG/R:out [build] /DONE:[CHECK]`.
+
 ### Stopping a background script
 
 ```
@@ -136,6 +150,12 @@ RUN/BG makelist.xpl ; WAIT/J $LJ ; ME list.txt
 RUN/BG/R:total sales-sum.xpl ; WAIT/J $LJ ; PR Total = $total
 ```
 
+**Keep editing, and show the result when it's ready.** No `WAIT`, so the editor stays live while the search runs; the window pops by itself on completion:
+
+```
+X/BG [dir /s C:\*.txt] /DONE:[txt $XO]
+```
+
 **Fire-and-forget, then check on it later.** Launch without waiting, keep editing, then:
 
 ```
@@ -153,6 +173,7 @@ KILL 3               ; stop job 3 if it's misbehaving
 | `RUN <file>` | Run a script in your session, synchronously |
 | `RUN/BG <file>` | Run a script as a background process |
 | `RUN/BG/R:<var> <file>` | …and deliver its output into `$<var>` on completion |
+| `X/BG [cmd] /DONE:[xpl]` | Run a shell command in the background; dispatch `xpl` (a completion hook) when it finishes — no `WAIT`, editor stays live |
 | `xyscript --run <file>` | Run a script headlessly from the command line |
 | `WAIT/J <id>` | Wait (non-freezing) until that job finishes |
 | `WAIT` | Wait until all background jobs finish |
@@ -172,7 +193,8 @@ KILL 3               ; stop job 3 if it's misbehaving
 ## Things to watch for
 
 - **A background script can't touch your live document.** Hand results back through a file, the `*Shell Output*` tab, or a `/R:<var>` return variable.
-- **`$XO`/`$RC` are "last finished," not per-job.** With only one background job at a time they're reliable; with several at once, prefer `/R:<var>` to avoid ambiguity.
+- **`$XO`/`$RC` are "last finished," not per-job.** With only one background job at a time they're reliable; with several at once, prefer `/R:<var>` to avoid ambiguity. (Inside a `/DONE:[…]` hook they're set to *that* job's result, so they're reliable there regardless.)
+- **`WAIT` disables the keyboard; `/DONE:[…]` doesn't.** A script parked on `WAIT`/`WAIT/J` owns the interpreter, so bound keys do nothing until it resumes. If you want the editor usable while a job runs and something to happen on completion, use a `/DONE:[…]` hook instead of launching then waiting.
 - **The background script's environment is clean** — system library only, working directory `$CWD`. It does *not* inherit your user library, config, or binders; have it `LOADLIB` what it needs.
 - **`RUN/BG` is for interactive use.** Launching it from a `--run` script that exits immediately can fail to start the child (the parent process exits before the job has a chance to spawn).
 - **Background shell-out needs its own `TRUST`.** A background script that wants to run `X`/`XV` must enable `TRUST 1` itself — the child starts untrusted, regardless of the parent's setting.

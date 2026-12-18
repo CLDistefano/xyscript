@@ -1761,6 +1761,11 @@ struct Job {
     /// rejection and elevates `$RC` — curl exits `0` even when the server refuses a command. `false`
     /// for ordinary shell jobs (whose output must never be scanned for false positives).
     is_mail: bool,
+    /// `X/BG [cmd] /DONE:[xpl]` — XPL to dispatch when the job finishes (a completion hook). `poll_jobs`
+    /// queues it into `pending_done` with the job's output + exit code; the editor sets `$XO`/`$RC`
+    /// from those and runs it as a fresh top-level command (no parked script, so the editor stays
+    /// live). `None` for jobs without a hook.
+    done_cmd: Option<String>,
 }
 
 /// A streaming `GREP` search running on a worker thread (see `EditorOp::Grep`). The worker sends
@@ -2996,6 +3001,11 @@ pub struct AppHost {
     /// `(var, output)` deliveries from finished `/R:<var>` jobs, awaiting the editor (which owns the
     /// interpreter's `Env`) to write each into its variable. Populated by `poll_jobs` on completion.
     pending_returns: Vec<(String, String)>,
+    /// `(command, output, exit_code)` completion hooks from finished `/DONE:[…]` jobs, awaiting the
+    /// editor (which owns command dispatch) to run each. Populated by `poll_jobs` on completion; the
+    /// editor sets `$XO`/`$RC` from `output`/`exit_code` before dispatching, so the hook sees ITS
+    /// job's result even when several jobs finish together.
+    pending_done: Vec<(String, String, i64)>,
     /// Submitted CMline commands, **newest first** (index 0 = most recent), for Up/Down recall +
     /// the `HISTORY` picker.
     command_history: Vec<String>,
@@ -3652,6 +3662,7 @@ impl AppHost {
             grep_blank: false,
             diff_source: None,
             pending_returns: Vec::new(),
+            pending_done: Vec::new(),
             command_history: Vec::new(),
             recently_closed: Vec::new(),
             history_pos: None,
@@ -5639,6 +5650,19 @@ impl AppHost {
     pub fn take_pending_returns(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.pending_returns)
     }
+    /// Drain the `(command, output, exit_code)` completion hooks from finished `/DONE:[…]` jobs. The
+    /// editor sets `$XO`/`$RC` (via [`set_last_shell_result`](Self::set_last_shell_result)) from each
+    /// tuple, then dispatches the command — only it can reach command dispatch.
+    pub fn take_pending_done(&mut self) -> Vec<(String, String, i64)> {
+        std::mem::take(&mut self.pending_done)
+    }
+    /// Set `$RC`/`$XO` to a specific job's result — used by the editor to give each `/DONE:[…]` hook
+    /// ITS job's exit code and output before dispatching, since `poll_jobs` leaves them at the
+    /// last-finished job's values.
+    pub fn set_last_shell_result(&mut self, code: i64, output: String) {
+        self.last_rc = code;
+        self.last_output = output;
+    }
     /// The font-picker dialog a `EDFONTS`/`UIFONTS`/`TXTFONTS` verb requested, if any; consumes it.
     pub fn take_font_picker_request(&mut self) -> Option<FontPickerKind> {
         self.font_picker_request.take()
@@ -6696,6 +6720,7 @@ impl AppHost {
             sink: JobSink::Console,
             cleanup: None,
             is_mail: false,
+            done_cmd: None,
         });
     }
 
@@ -7085,6 +7110,11 @@ impl AppHost {
                 if let Some(var) = &job.return_var {
                     self.pending_returns.push((var.clone(), job.output.clone()));
                 }
+                // `/DONE:[…]` — queue the completion hook with this job's output + exit code, so the
+                // editor can set `$XO`/`$RC` to THIS job's result before dispatching it.
+                if let Some(cmd) = &job.done_cmd {
+                    self.pending_done.push((cmd.clone(), job.output.clone(), code));
+                }
                 match job.sink {
                     JobSink::ShellTab => {
                         self.append_shell_output_text(&format!("(exit {code})\n\n"));
@@ -7327,6 +7357,7 @@ impl AppHost {
             sink: JobSink::ShellTab,
             cleanup: Some(tmp),
             is_mail: true,
+            done_cmd: None,
         });
         self.start_shell_output_log(&format!(
             "sending mail to {} (job {id})…\n",
@@ -7409,6 +7440,7 @@ impl AppHost {
             sink,
             cleanup: None,
             is_mail: true,
+            done_cmd: None,
         });
         self.start_shell_output_log(&header);
         id
@@ -13285,6 +13317,7 @@ impl Host for AppHost {
                     sink: JobSink::Compile { doc: doc_id },
                     cleanup: None,
                     is_mail: false,
+                    done_cmd: None,
                 });
                 return Ok(Value::str(format!("COMPILE: {cmd} (job {id})…")));
             }
@@ -13981,7 +14014,7 @@ impl Host for AppHost {
                 // No status (it would itself be a suppressible op-result; QUIET stays silent).
                 return Ok(Value::str(""));
             }
-            EditorOp::ShellBg { cmd, return_var } => {
+            EditorOp::ShellBg { cmd, return_var, done } => {
                 if !self.shell_trusted {
                     return Err(XplError::trappable(
                         "shell-out is disabled; enable it with TRUST 1",
@@ -13993,7 +14026,7 @@ impl Host for AppHost {
                 let (tx, rx) = std::sync::mpsc::sync_channel(JOB_CHANNEL_CAP);
                 let child = std::sync::Arc::new(std::sync::Mutex::new(None));
                 spawn_shell_job(shell_command(&cmd), None, None, tx, std::sync::Arc::clone(&child));
-                self.jobs.push(Job { id, cmd: cmd.clone(), rx, child, output: String::new(), return_var, sink: JobSink::ShellTab, cleanup: None, is_mail: false });
+                self.jobs.push(Job { id, cmd: cmd.clone(), rx, child, output: String::new(), return_var, sink: JobSink::ShellTab, cleanup: None, is_mail: false, done_cmd: done });
                 // Stream into the *Shell Output* tab under a header, live as the job runs. With SW
                 // on, switch to that tab so the output is visible; with SW off it streams hidden.
                 self.start_shell_output_log(&format!("$ {cmd}  (job {id})\n"));
@@ -14040,6 +14073,7 @@ impl Host for AppHost {
                     sink: JobSink::ShellTab,
                     cleanup: None,
                     is_mail: false,
+                    done_cmd: None,
                 });
                 self.start_shell_output_log(&format!("$ {display}  (job {id})\n"));
                 return Ok(Value::str(format!("background script: job {id}: {}", abs.display())));
@@ -14076,6 +14110,7 @@ impl Host for AppHost {
                     sink: JobSink::ShellTab,
                     cleanup: None,
                     is_mail: false,
+                    done_cmd: None,
                 });
                 self.start_shell_output_log(&format!("$ {display}  (job {id})\n"));
                 return Ok(Value::str(format!("background code: job {id}")));
