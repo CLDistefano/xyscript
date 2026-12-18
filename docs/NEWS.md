@@ -8,7 +8,9 @@ Each `## v…` section below is the text that tab displays. When a release is cu
 `packaging/gen-news.py <version>` scaffolds a fresh section from the merged pull
 requests since the last tag; trim it to the user-facing highlights before tagging.
 
-## Unreleased
+## v0.1.19
+
+*2026-12-18*
 
 - **Errors now point to where they happened.** XPL error messages now carry a
   line and column. A mistake in a `RUN` file reads `script.xpl:2:1: …` (the same
