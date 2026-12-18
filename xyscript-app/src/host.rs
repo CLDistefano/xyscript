@@ -5950,12 +5950,19 @@ impl AppHost {
     /// needed, and making sure it's marked visible). If it's already shown in a pane, just focus that
     /// pane. Splits DIRECTLY with the SO buffer's id — no throwaway empty pane — since it pre-exists.
     pub fn pane_open_shell(&mut self, dir: crate::panes::Split) -> Result<(), String> {
+        // The pane we're splitting FROM is the Console's opener — captured before the split (the
+        // focused pane's doc = `active`), so closing the Console pane (`AB`) returns focus there. A
+        // split doesn't touch `focus_prev`/`switch_buffer`, so this is the only chance to record it.
+        let opener = self.docs.get(self.active).map(|d| d.id());
         let idx = self.shell_output_doc_index(); // find-or-create the SO buffer
         self.shell_output_visible = true; // showing it in a pane implies it's visible
         let so_id = self.docs[idx].id();
         if self.panes.focus_doc_if_shown(so_id) {
             self.adopt_pane_focus(); // already in a pane → just focus it
             return Ok(());
+        }
+        if opener != Some(so_id) {
+            self.note_console_opener(opener); // first-entry only; held stable until the Console closes
         }
         match self.panes.split(dir, so_id, crate::panes::Side::Second) {
             Ok(_) => {
@@ -10249,6 +10256,14 @@ impl AppHost {
         };
         if closing_console {
             self.console_opener = None; // consumed; the next SH records a fresh opener
+        }
+        // The Console is a transient overlay: when it's shown in a SPLIT pane (`SW/H` / `SW/V`),
+        // closing it drops that pane so the overlay fully disappears and you're back to a single view
+        // — mirroring how closing it as a tab (`SH`) returns you to one buffer. Without this, the
+        // stable-views rule below would instead repoint the Console's pane to an arbitrary other file.
+        // The focused pane IS the Console's here; collapse it before removing the buffer.
+        if closing_console && self.panes.pane_count() > 1 {
+            self.panes.close_focused();
         }
         self.docs.remove(self.active);
         // Removing shifts every index after `active`, so the stored alternate would point at the
@@ -18228,6 +18243,48 @@ mod tests {
         h.editor_op(EditorOp::CloseBuffer).unwrap();
         assert_eq!(h.docs[h.active].id(), b_id, "AB should return to File B, not File A");
         assert_ne!(h.docs[h.active].id(), a_id);
+    }
+
+    #[test]
+    fn closing_a_console_pane_returns_focus_to_the_tab_it_split_from() {
+        // `SW/H` / `SW/V` open the Console in a split pane (not a tab switch), so the tab-focus paths
+        // never recorded its opener. Reported: closing that Console pane didn't return to the file it
+        // was split from. `pane_open_shell` now records the opener like the SH path.
+        use super::{AppHost, Document, EditorOp, SHELL_OUTPUT_NAME};
+        use xyscript_xpl::Host;
+        let mut h = AppHost::new();
+        h.docs.clear();
+        h.docs.push(Document::new()); // 0 = File A (the opener)
+        h.docs.push(Document::new()); // 1 = File B
+        let a_id = h.docs[0].id();
+        let b_id = h.docs[1].id();
+        h.active = 0; // working in File A, single pane
+        h.sync_panes();
+
+        // `SW/V`: show the Console in a side-by-side split. Focus moves into the Console pane.
+        h.editor_op(EditorOp::PaneShell { stacked: false }).unwrap();
+        assert_eq!(h.docs[h.active].label(), Some(SHELL_OUTPUT_NAME), "focus is in the Console pane");
+        assert!(h.pane_count() > 1, "SW/V created a split");
+
+        // `AB` closes the Console buffer AND collapses its pane (the overlay fully disappears), landing
+        // focus on File A — the tab the split was opened from — not File B (the old left-neighbor bug).
+        // File B stays open as a background tab; only the split goes away.
+        h.editor_op(EditorOp::CloseBuffer).unwrap();
+        assert_eq!(h.pane_count(), 1, "the Console pane collapsed; no lingering split");
+        assert_eq!(h.docs[h.active].id(), a_id, "focus returns to the opener (A), not B");
+        assert!(h.docs.iter().any(|d| d.id() == b_id), "File B is still open as a tab");
+
+        // Single-file case (the common one): File A + Console in a split, nothing else open.
+        let mut h = AppHost::new();
+        h.docs.clear();
+        h.docs.push(Document::new()); // A
+        let a_id = h.docs[0].id();
+        h.active = 0;
+        h.sync_panes();
+        h.editor_op(EditorOp::PaneShell { stacked: false }).unwrap();
+        h.editor_op(EditorOp::CloseBuffer).unwrap();
+        assert_eq!(h.pane_count(), 1, "the split collapsed back to a single pane");
+        assert_eq!(h.docs[h.active].id(), a_id, "back on File A");
     }
 
     #[test]
