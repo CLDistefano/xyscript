@@ -7685,6 +7685,11 @@ impl GuiApp {
             || self.editor.close_prompt().is_some()
             || self.editor.open_prompt().is_some()
             || self.editor.verify_active()
+            // The font picker (EDFONTS/UIFONTS/TXTFONTS/…) is an egui dialog, but treat it like a
+            // modal for bindings: a bound NAV verb is routed in as a synthetic arrow (so it can
+            // drive the family list, handled in `render_font_picker`), and any other bound command
+            // is swallowed rather than run against the document behind the open picker.
+            || self.font_picker.is_some()
     }
     /// True when an open overlay (a blocking modal, or an egui dialog `Window`) dismisses on `Esc`.
     /// Physical Esc must reach egui so that handler fires — even when the keymap binds Esc to a command
@@ -8036,6 +8041,47 @@ impl GuiApp {
         // Esc dismisses (as Cancel), matching the other dialogs. A focused search/size field eats
         // the first Esc to defocus; a second then closes — standard egui behaviour.
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Keyboard-drive the family list: egui doesn't navigate a column of `selectable_label`s on
+        // its own, so step the highlight here. ↑/↓ move one, PgUp/PgDn ±10, Home/End jump to the
+        // ends; Enter confirms (like OK). Both physical arrows and a user's bound nav verbs land
+        // here — the latter routed in as synthetic arrows because the picker is in
+        // `modal_blocks_bindings` (see there). A moved highlight is revealed via `scroll_to_selected`.
+        let (up, down, pgup, pgdn, home, end, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::PageDown),
+                i.key_pressed(egui::Key::Home),
+                i.key_pressed(egui::Key::End),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        if !picker.families.is_empty() && (up || down || pgup || pgdn || home || end) {
+            let n = picker.families.len();
+            let cur = picker
+                .families
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(&picker.selected))
+                .unwrap_or(0);
+            let next = if home {
+                0
+            } else if end {
+                n - 1
+            } else if up {
+                cur.saturating_sub(1)
+            } else if down {
+                (cur + 1).min(n - 1)
+            } else if pgup {
+                cur.saturating_sub(10)
+            } else {
+                (cur + 10).min(n - 1)
+            };
+            if next != cur {
+                picker.selected = picker.families[next].clone();
+                picker.scroll_to_selected = true;
+            }
+        }
         let mut open = true;
         let mut do_ok = false;
         let mut do_cancel = false;
@@ -8134,7 +8180,7 @@ impl GuiApp {
                     }
                 });
             });
-        if do_ok {
+        if do_ok || enter {
             let picker = self.font_picker.take().unwrap();
             match picker.kind {
                 // Preview/TOPDF body: family + size, no style.
