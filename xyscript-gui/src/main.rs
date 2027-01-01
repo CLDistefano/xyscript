@@ -147,6 +147,11 @@ fn fmt_size(pt: f32) -> String {
 const SIZE_PRESETS: &[f32] =
     &[8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 48.0, 72.0];
 
+/// `Attrs::metadata` flag marking an editor run to FAUX-bold at draw time — set when the editor family
+/// is a concrete name with no real bold face, so cosmic would otherwise drop it for a proportional
+/// fallback (it only keeps a *named* family at an exact weight match). See `family_has_real_bold`.
+const FAUX_BOLD_META: usize = 1;
+
 /// Map an `EDSTYLE` value to cosmic `Attrs` weight + slant for the editor canvas (cosmic matches
 /// the styled face from its DB, or synthesizes when absent).
 fn editor_cosmic_style(style: FontStyle) -> (cosmic_text::Weight, cosmic_text::Style) {
@@ -1178,6 +1183,27 @@ mod menu_tests {
                 "chrome symbols must be first in {fam:?}, ahead of any UIFAMILY font"
             );
         }
+    }
+
+    #[test]
+    fn attrs_metadata_reaches_shaped_glyphs() {
+        // The faux-bold draw keys off `glyph.metadata & FAUX_BOLD_META` — this proves cosmic actually
+        // carries an `Attrs::metadata` bit from a manually-built `AttrsList` (the editor's shaping path,
+        // NOT `set_rich_text`) through to each shaped `LayoutGlyph`.
+        use cosmic_text::{Attrs, AttrsList, Buffer, BufferLine, FontSystem, LineEnding, Metrics, Shaping};
+        let mut fs = FontSystem::new();
+        let mut al = AttrsList::new(&Attrs::new());
+        al.add_span(0..3, &Attrs::new().metadata(FAUX_BOLD_META)); // "abc" flagged, "def" not
+        let bl = BufferLine::new("abcdef".to_string(), LineEnding::default(), al, Shaping::Advanced);
+        let mut buf = Buffer::new(&mut fs, Metrics::new(16.0, 20.0));
+        buf.lines = vec![bl];
+        buf.set_size(Some(1000.0), Some(100.0));
+        buf.shape_until_scroll(&mut fs, false);
+        let metas: Vec<usize> =
+            buf.layout_runs().flat_map(|r| r.glyphs.iter().map(|g| (g.start, g.metadata))).map(|(_, m)| m).collect();
+        assert!(metas.len() >= 6, "shaped all six glyphs: {metas:?}");
+        assert_eq!(&metas[..3], &[FAUX_BOLD_META; 3], "flagged span carries metadata: {metas:?}");
+        assert_eq!(&metas[3..6], &[0; 3], "unflagged span has no metadata: {metas:?}");
     }
 
     #[test]
@@ -4043,34 +4069,53 @@ impl GuiApp {
         // Proportional editor font (`USEFONT`/`EDPROPFAMILY`) for prose; monospace otherwise. Shaping,
         // hit-testing and the raster all read the same family so the caret/clicks stay aligned.
         let fam = self.editor_render_family();
-        // `EDSTYLE` → cosmic weight/slant (cosmic does its own face matching/synthesis).
-        let (e_weight, e_style) = editor_cosmic_style(self.editor.editor_font_style());
+        // `EDSTYLE` → bold/italic intent (cosmic matches the face, synthesizing slant when absent).
+        let fstyle = self.editor.editor_font_style();
+        let (base_bold, base_ital) = (fstyle.bold(), fstyle.italic());
+        // A concrete named monospace family with NO real bold face (e.g. Lucida Console / LCU_DOS): on a
+        // bold run cosmic would abandon the family for a PROPORTIONAL fallback (it keeps a named family
+        // only at an exact weight match). Detect that and instead shape bold runs at REGULAR weight — the
+        // same mono face, so the fixed-pitch grid is preserved — and FAUX-bold by double-striking at draw
+        // time (see the glyph loop). `Family::Monospace` (fam None) is immune, and italic/underline never
+        // changed the weight, so they were never affected.
+        let fam_lacks_bold = fam.as_deref().is_some_and(|n| !self.family_has_real_bold(n));
+        // Resolve a bold intent → (weight to SHAPE with, faux-bold flag). Faux shapes at NORMAL so it
+        // stays on the mono face; a real bold face (or `Family::Monospace`) uses `Weight::BOLD` as before.
+        let resolve_weight = move |bold: bool| -> (cosmic_text::Weight, bool) {
+            match (bold, fam_lacks_bold) {
+                (true, true) => (cosmic_text::Weight::NORMAL, true),
+                (true, false) => (cosmic_text::Weight::BOLD, false),
+                (false, _) => (cosmic_text::Weight::NORMAL, false),
+            }
+        };
+        let style_of = |ital: bool| {
+            if ital { cosmic_text::Style::Italic } else { cosmic_text::Style::Normal }
+        };
         let mono = || {
+            let (weight, faux) = resolve_weight(base_bold);
             let a = match &fam {
                 Some(n) => Attrs::new().family(Family::Name(n)),
                 None => Attrs::new().family(Family::Monospace),
-            };
-            a.weight(e_weight).style(e_style)
+            }
+            .weight(weight)
+            .style(style_of(base_ital));
+            if faux { a.metadata(FAUX_BOLD_META) } else { a }
         };
-        // Like `mono()` but with a colour and the `MDA` bold/italic bits folded in: a set bold/italic
-        // bit forces that face, otherwise the base `EDSTYLE` weight/slant applies (attributes ADD
-        // emphasis on top of the document's font style). Underline is not a cosmic attr — drawn later.
+        // Like `mono()` but with a colour and the `MDA` bold/italic bits folded in: a set bold/italic bit
+        // ADDS that emphasis on top of the base `EDSTYLE` style. Underline is not a cosmic attr — drawn
+        // later; a missing bold face is faux-bolded (see `resolve_weight`) rather than switching fonts.
         let mono_attr = |color: CColor, attr: u8| -> Attrs {
-            let base = match &fam {
+            let bold = base_bold || attr & xyscript_app::document::ATTR_BOLD != 0;
+            let ital = base_ital || attr & xyscript_app::document::ATTR_ITALIC != 0;
+            let (weight, faux) = resolve_weight(bold);
+            let a = match &fam {
                 Some(n) => Attrs::new().family(Family::Name(n)),
                 None => Attrs::new().family(Family::Monospace),
-            };
-            let weight = if attr & xyscript_app::document::ATTR_BOLD != 0 {
-                cosmic_text::Weight::BOLD
-            } else {
-                e_weight
-            };
-            let style = if attr & xyscript_app::document::ATTR_ITALIC != 0 {
-                cosmic_text::Style::Italic
-            } else {
-                e_style
-            };
-            base.weight(weight).style(style).color(color)
+            }
+            .weight(weight)
+            .style(style_of(ital))
+            .color(color);
+            if faux { a.metadata(FAUX_BOLD_META) } else { a }
         };
         // Foreground colour (`FGCOLOR`): the default text colour. Syntax-highlighted tokens keep
         // their theme colour; un-kinded (plain) text uses the configured foreground.
@@ -4336,7 +4381,9 @@ impl GuiApp {
             w.hash(&mut h);
             self.editor.wrap().hash(&mut h);
             fam.hash(&mut h);
-            format!("{e_weight:?}{e_style:?}").hash(&mut h);
+            // Editor bold/italic intent + whether the family lacks a real bold face (faux-bold path) —
+            // any of these changes the shaped layout, so they must invalidate the reuse pool.
+            (base_bold, base_ital, fam_lacks_bold).hash(&mut h);
             (self.font_size * s).to_bits().hash(&mut h);
             (self.line_height * s).to_bits().hash(&mut h);
             h.finish()
@@ -4845,9 +4892,52 @@ impl GuiApp {
                         }
                     }
                 }
-                self.swash.with_pixels(&mut self.font_system, physical.cache_key, gc, |gx, gy, pc| {
-                    blend_cell(canvas, w, h, physical.x + gx, physical.y + gy, 1, 1, pc);
-                });
+                if glyph.metadata & FAUX_BOLD_META != 0 {
+                    // Faux-bold (the mono family has no real bold face): widen every stroke by `emb` px via
+                    // a horizontal MAX-dilation of the coverage mask — each output column takes the fullest
+                    // coverage in the `emb` px to its left, so interiors stay solid and stems genuinely
+                    // thicken. (A plain alpha-blended re-strike only tinted the AA edge and still read as
+                    // regular.) The advance is unchanged, so the fixed-pitch grid, caret and clicks stay
+                    // aligned; scale-aware so the weight tracks the zoom on HiDPI.
+                    let emb = self.render_scale.round().max(1.0) as usize;
+                    let mut pts: Vec<(i32, i32, u8)> = Vec::new();
+                    self.swash.with_pixels(&mut self.font_system, physical.cache_key, gc, |gx, gy, pc| {
+                        if pc.a() != 0 {
+                            pts.push((gx, gy, pc.a()));
+                        }
+                    });
+                    if !pts.is_empty() {
+                        let min_x = pts.iter().map(|p| p.0).min().unwrap();
+                        let max_x = pts.iter().map(|p| p.0).max().unwrap();
+                        let min_y = pts.iter().map(|p| p.1).min().unwrap();
+                        let max_y = pts.iter().map(|p| p.1).max().unwrap();
+                        let gw = (max_x - min_x) as usize + 1 + emb;
+                        let gh = (max_y - min_y) as usize + 1;
+                        let mut grid = vec![0u8; gw * gh];
+                        for (gx, gy, a) in pts {
+                            let (bx, by) = ((gx - min_x) as usize, (gy - min_y) as usize);
+                            for dx in 0..=emb {
+                                let idx = by * gw + bx + dx;
+                                if a > grid[idx] {
+                                    grid[idx] = a;
+                                }
+                            }
+                        }
+                        for by in 0..gh {
+                            for bx in 0..gw {
+                                let a = grid[by * gw + bx];
+                                if a != 0 {
+                                    let c = CColor::rgba(gc.r(), gc.g(), gc.b(), a);
+                                    blend_cell(canvas, w, h, physical.x + min_x + bx as i32, physical.y + min_y + by as i32, 1, 1, c);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.swash.with_pixels(&mut self.font_system, physical.cache_key, gc, |gx, gy, pc| {
+                        blend_cell(canvas, w, h, physical.x + gx, physical.y + gy, 1, 1, pc);
+                    });
+                }
             }
         }
     }
@@ -4857,6 +4947,20 @@ impl GuiApp {
         self.win_hslice.get(line).copied().flatten()
     }
 
+    /// True if the editor family `family` has a REAL bold face cosmic can use for `Weight::BOLD`
+    /// (an exact 700-weight face in that family). cosmic's fallback keeps a *named* family only at an
+    /// exact weight match (`font_weight_diff == 0`), so a family with no 700 face makes a bold run drop
+    /// the family entirely and fall back to a PROPORTIONAL system font — the "«MDBO» switches to a
+    /// proportional font" bug. When this is false we shape bold runs at regular weight (keeping the mono
+    /// metrics) and faux-bold them at draw time instead. `Family::Monospace` (no named family) is immune,
+    /// because cosmic's monospace relaxation then admits the near-weight mono face.
+    fn family_has_real_bold(&self, family: &str) -> bool {
+        self.font_system.db().faces().any(|f| {
+            f.weight.0 == cosmic_text::Weight::BOLD.0
+                && f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family))
+        })
+    }
+
     /// #2/#3: measure the true monospace cell width (device px) from the editor font, by shaping a short
     /// run and dividing. Used for the horizontal scrollbar extent (#2) and the char-wrap grid (#3), so
     /// geometry matches the glyphs cosmic actually lays out rather than the `×0.6` estimate.
@@ -4864,12 +4968,15 @@ impl GuiApp {
         let scale = self.render_scale;
         let metrics = Metrics::new(self.font_size * scale, self.line_height * scale);
         let fam = self.editor_render_family();
-        let (e_weight, e_style) = editor_cosmic_style(self.editor.editor_font_style());
+        // Measure the cell at REGULAR weight: the monospace advance is weight-independent, and a bold
+        // `EDSTYLE` on a family lacking a real bold face would otherwise shape a proportional fallback
+        // here and throw the grid off (bold runs are faux-bolded at draw time, same advance).
+        let (_, e_style) = editor_cosmic_style(self.editor.editor_font_style());
         let attrs = match &fam {
             Some(n) => Attrs::new().family(Family::Name(n)),
             None => Attrs::new().family(Family::Monospace),
         }
-        .weight(e_weight)
+        .weight(cosmic_text::Weight::NORMAL)
         .style(e_style);
         let mut mb = Buffer::new(&mut self.font_system, metrics);
         mb.set_text("00000000", &attrs, Shaping::Advanced, None);
@@ -4913,12 +5020,14 @@ impl GuiApp {
         let scale = self.render_scale;
         let metrics = Metrics::new(self.font_size * scale, self.line_height * scale);
         let fam = self.editor_render_family();
-        let (e_weight, e_style) = editor_cosmic_style(self.editor.editor_font_style());
+        // Regular weight: the char-wrap column count must match the mono cell, which is weight-independent
+        // (and avoids a proportional-fallback mismatch when `EDSTYLE` is bold on a no-bold-face family).
+        let (_, e_style) = editor_cosmic_style(self.editor.editor_font_style());
         let attrs = match &fam {
             Some(n) => Attrs::new().family(Family::Name(n)),
             None => Attrs::new().family(Family::Monospace),
         }
-        .weight(e_weight)
+        .weight(cosmic_text::Weight::NORMAL)
         .style(e_style);
         let adv = if self.win_hadvance > 0.1 { self.win_hadvance } else { (self.font_size * scale * 0.6).max(1.0) };
         let est = ((w as f32 / adv).ceil() as usize).max(1);
