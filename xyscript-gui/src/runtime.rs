@@ -3334,6 +3334,13 @@ const NUMPAD_LEFT: u8 = 75;
 const NUMPAD_RIGHT: u8 = 77;
 const NUMPAD_PAGE_UP: u8 = 73;
 const NUMPAD_PAGE_DOWN: u8 = 81;
+/// Home / End — the gray cluster (92 / 96) and the NumLock-off numpad KP7 / KP1 (71 / 79). Let a
+/// bound Home/End fall back to jumping a modal list to its top/bottom by physical identity, the same
+/// as the arrows and page keys, even when its verb isn't a recognized jump verb. See `nav_code_egui_key`.
+const HOME: u8 = 92;
+const END: u8 = 96;
+const NUMPAD_HOME: u8 = 71;
+const NUMPAD_END: u8 = 79;
 /// Backspace scancode (delete-back, `BD`). Re-injected as egui Backspace for modal filter editing.
 const BACKSPACE: u8 = 14;
 /// The physical forward-Delete keys — all bind the delete-forward verb (`RC`): numpad Del (83), the
@@ -3473,7 +3480,7 @@ fn edit_code_egui_key(code: u8) -> Option<egui::Key> {
     }
 }
 
-/// Map a physical nav SCANCODE (gray or numpad arrows / page keys) to the egui `Key` a modal's
+/// Map a physical nav SCANCODE (gray or numpad arrows / page / home-end keys) to the egui `Key` a modal's
 /// handler understands. Used as a FALLBACK so a nav key rebound to a command whose first word
 /// isn't a nav verb — e.g. `80=IF NOT $TX;GT;ELSE;LD;EI` on Numpad-Down, where the buried `LD`
 /// can't be spotted statically — still navigates a modal by the key's physical identity (its
@@ -3487,6 +3494,8 @@ fn nav_code_egui_key(code: u8) -> Option<egui::Key> {
         ARROW_RIGHT | NUMPAD_RIGHT => Some(egui::Key::ArrowRight),
         PAGE_UP | NUMPAD_PAGE_UP => Some(egui::Key::PageUp),
         PAGE_DOWN | NUMPAD_PAGE_DOWN => Some(egui::Key::PageDown),
+        HOME | NUMPAD_HOME => Some(egui::Key::Home),
+        END | NUMPAD_END => Some(egui::Key::End),
         _ => None,
     }
 }
